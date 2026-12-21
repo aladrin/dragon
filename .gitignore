@@ -1,0 +1,23 @@
+# Compiled binaries & build artifacts
+/bin/
+/dist/
+/dragon
+
+# Go test, coverage & scratch artifacts
+*.test
+*.out
+coverage.txt
+/tmp/
+
+# Local test PKI, keys & secret artifacts
+*.key
+*.pem
+*.p12
+*.sops.*
+.env
+.env.*
+
+# Editor & OS files
+*.swp
+*~
+.DS_Store

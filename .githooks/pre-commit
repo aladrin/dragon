@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED="$(git diff --cached --no-renames --name-only)"
+
+# Skip empty commits with no staged changes.
+if [ -z "$STAGED" ]; then
+	exit 0
+fi
+
+# Reject accidental secret, private-key, or SOPS/Vault ciphertext commits.
+STAGED_ADDED="$(git diff --cached --no-renames --name-only --diff-filter=ACMR)"
+if [ -n "$STAGED_ADDED" ]; then
+	PAT_SOPS='ENC\[AES256''_GCM,data:'
+	PAT_VAULT='^\$ANSIBLE''_VAULT;[0-9]'
+	PAT_PKEY='^-----BEGIN [A-Z0-9 ]*''PRIVATE KEY-----'
+	PAT_AGE='AGE-SECRET''-KEY-1'
+	BAD_FILES="$(
+		printf '%s\n' "$STAGED_ADDED" | while IFS= read -r f; do
+			if [ -n "$f" ] && git show ":$f" 2>/dev/null | grep -Eq "${PAT_SOPS}|${PAT_VAULT}|${PAT_PKEY}|${PAT_AGE}"; then
+				printf '  %s\n' "$f"
+			fi
+		done
+	)"
+	if [ -n "$BAD_FILES" ]; then
+		echo "pre-commit: staged secret or encrypted payload detected:" >&2
+		printf '%s\n' "$BAD_FILES" >&2
+		exit 1
+	fi
+fi
+
+# Respect explicit manual edits or additions to VERSION.
+if printf '%s\n' "$STAGED" | grep -qx 'VERSION'; then
+	exit 0
+fi
+
+# Only bump VERSION when Go source or module files are staged.
+if ! printf '%s\n' "$STAGED" | grep -q '\.go$' &&
+   ! printf '%s\n' "$STAGED" | grep -qx 'go\.mod' &&
+   ! printf '%s\n' "$STAGED" | grep -qx 'go\.sum'; then
+	exit 0
+fi
+
+VER_FILE="VERSION"
+if [ ! -f "$VER_FILE" ]; then
+	printf '0.1.0\n' > "$VER_FILE"
+	git add "$VER_FILE"
+	exit 0
+fi
+
+CUR_VER="$(tr -d ' \t\r\n' < "$VER_FILE")"
+OLD_IFS="$IFS"
+IFS='.'
+# shellcheck disable=SC2086
+set -- $CUR_VER
+IFS="$OLD_IFS"
+
+if [ "$#" -ne 3 ]; then
+	echo "pre-commit: invalid VERSION format '$CUR_VER' (expected MAJOR.MINOR.PATCH)" >&2
+	exit 1
+fi
+
+MAJOR="$1"
+MINOR="$2"
+PATCH="$3"
+
+case "$MAJOR$MINOR$PATCH" in
+	*[!0-9]*|"")
+		echo "pre-commit: non-numeric VERSION '$CUR_VER'" >&2
+		exit 1
+		;;
+esac
+
+NEXT_PATCH=$((PATCH + 1))
+NEXT_VER="${MAJOR}.${MINOR}.${NEXT_PATCH}"
+printf '%s\n' "$NEXT_VER" > "$VER_FILE"
+git add "$VER_FILE"
+echo "[pre-commit] VERSION bumped: ${CUR_VER} -> ${NEXT_VER}" >&2
