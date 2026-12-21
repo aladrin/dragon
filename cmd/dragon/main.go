@@ -1,18 +1,29 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 
 	"github.com/aladrin/dragon"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runContext(context.Background(), args, strings.NewReader(""), stdout, stderr)
+}
+
+func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
@@ -25,9 +36,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "version", "-v", "-version", "--version":
 		printVersion(stdout)
 		return 0
-	case "cpu", "keeper", "shim",
-		"ls", "cat", "write", "tail", "stat",
-		"mount", "store", "ca":
+	case "ca":
+		return runCA(args[1:], stdout, stderr)
+	case "cpu":
+		return runCPU(ctx, args[1:], stdout, stderr)
+	case "ls":
+		return runLs(ctx, args[1:], stdout, stderr)
+	case "cat":
+		return runCat(ctx, args[1:], stdout, stderr)
+	case "write":
+		return runWrite(ctx, args[1:], stdin, stderr)
+	case "tail":
+		return runTail(ctx, args[1:], stdout, stderr)
+	case "stat":
+		return runStat(ctx, args[1:], stdout, stderr)
+	case "keeper", "shim", "mount", "store":
 		fmt.Fprintf(stderr, "dragon %s: not yet implemented\n", args[0])
 		return 1
 	default:
@@ -47,11 +70,11 @@ Daemon & Internal Roles:
   dragon shim   <proc-id>                           Internal detached per-job supervisor
 
 Built-in Zero-Mount 9P Client:
-  dragon ls     [-l] <path>                         Directory listing over 9P2000
+  dragon ls     [-l] [path]                         Directory listing over 9P2000
   dragon cat    <path>...                           Read file(s) to stdout
   dragon write  <path> [text | -]                   Write args or stdin to ctl/spec synchronously
-  dragon tail   [-f] <path>                         Stream live stdout/stderr/events
-  dragon stat   <path>                              Raw 9P Dir stat metadata
+  dragon tail   [-f] [-n 10] <path>                 Stream live stdout/stderr/events
+  dragon stat   <path>...                           Raw 9P Dir stat metadata
 
 VFS Mount & Packaging Helpers:
   dragon mount  <mountpoint>                        Mount keeper 9P tree via OS v9fs / FUSE helper
