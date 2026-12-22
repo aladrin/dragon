@@ -20,6 +20,7 @@ import (
 	"github.com/aladrin/dragon/internal/cpu"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
+	"github.com/aladrin/dragon/internal/store"
 )
 
 const testCLIWorkerArg = "__dragon_cli_worker__"
@@ -111,6 +112,12 @@ func TestCLIDispatch(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
+	if code := run([]string{"store"}, &out, &errOut); code != 2 {
+		t.Fatalf("store missing-subcommand exit = %d, want 2", code)
+	}
+
+	out.Reset()
+	errOut.Reset()
 	if code := run([]string{"shim"}, &out, &errOut); code != 2 {
 		t.Fatalf("shim missing-arg exit = %d, want 2", code)
 	}
@@ -191,7 +198,10 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(rtBase) })
+	t.Cleanup(func() {
+		_ = store.RemoveTree(filepath.Join(rtBase, "st"))
+		_ = os.RemoveAll(rtBase)
+	})
 
 	procDir := filepath.Join(rtBase, "p")
 	runDir := filepath.Join(rtBase, "r")
@@ -204,8 +214,35 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Executable: %v", err)
 	}
-	if err := os.Symlink(exe, filepath.Join(srcRoot, "bin", "worker")); err != nil {
+	exeBytes, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatalf("ReadFile exe: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcRoot, "bin", "worker.bin"), exeBytes, 0o755); err != nil {
+		t.Fatalf("WriteFile worker.bin: %v", err)
+	}
+	if err := os.Symlink("worker.bin", filepath.Join(srcRoot, "bin", "worker")); err != nil {
 		t.Fatalf("Symlink worker: %v", err)
+	}
+
+	// Pack artifact into /store/<sha256> via `dragon store pack` and verify via `dragon store verify`.
+	var packOut, packErr bytes.Buffer
+	if code := run([]string{"store", "pack", "-store-dir", storeDir, srcRoot}, &packOut, &packErr); code != 0 {
+		t.Fatalf("dragon store pack failed (%d): %s", code, packErr.String())
+	}
+	storeRef := strings.TrimSpace(packOut.String())
+	if !strings.HasPrefix(storeRef, "/store/") {
+		t.Fatalf("unexpected store pack output %q", storeRef)
+	}
+	packOut.Reset()
+	packErr.Reset()
+	if code := run([]string{"store", "verify", "-store-dir", storeDir, storeRef}, &packOut, &packErr); code != 0 {
+		t.Fatalf("dragon store verify failed (%d): %s", code, packErr.String())
+	}
+	packOut.Reset()
+	packErr.Reset()
+	if code := run([]string{"store", "ls", "-store-dir", storeDir}, &packOut, &packErr); code != 0 || strings.TrimSpace(packOut.String()) != storeRef {
+		t.Fatalf("dragon store ls = (%d, %q, %q), want %q", code, packOut.String(), packErr.String(), storeRef)
 	}
 
 	// 1. Provision Ed25519 Root CA, cpu01 node cert, and op01 operator cert via `dragon ca`.
@@ -285,7 +322,6 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		if !cpu1Stopped {
 			stopCPU1()
 		}
-		// Ensure no detached shim is leaked if an assertion fails mid-test.
 		if leftover, derr := shim.Discover(context.Background(), procDir); derr == nil {
 			for _, cli := range leftover {
 				_ = cli.Purge(context.Background())
@@ -304,7 +340,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		return code, out.String(), errOut.String()
 	}
 
-	// 3. Verify `dragon ls` and `dragon ls -l /`.
+	// 3. Verify `dragon ls` on `/` and `/store/<sha256>/bin`.
 	code, out, errStr := execCLIAt(addr, "ls", "", "/")
 	if code != 0 {
 		t.Fatalf("dragon ls / failed (%d): %s", code, errStr)
@@ -313,9 +349,9 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("dragon ls / = %q", out)
 	}
 
-	code, out, errStr = execCLIAt(addr, "ls", "", "-l", "/")
-	if code != 0 || !strings.Contains(out, "dr-xr-xr-x") || !strings.Contains(out, "--w--w--w-") {
-		t.Fatalf("dragon ls -l / failed (%d): out=%q err=%q", code, out, errStr)
+	code, out, errStr = execCLIAt(addr, "ls", "", "-l", storeRef+"/bin")
+	if code != 0 || !strings.Contains(out, "lrwxrwxrwx") || !strings.Contains(out, "-r-xr-xr-x") {
+		t.Fatalf("dragon ls -l %s/bin failed (%d): out=%q err=%q", storeRef, code, out, errStr)
 	}
 
 	// 4. Verify `dragon stat /status /ctl`.
@@ -381,7 +417,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatal("timed out waiting for dragon tail -f Tflush shutdown")
 	}
 
-	// 8. Allocate /proc/1 via /proc/clone, load jobfile(5) spec, stage RAM secret, and start workload.
+	// 8. Allocate /proc/1 via /proc/clone, load jobfile(5) referencing /store/<sha256>, stage RAM secret, and start workload.
 	code, out, errStr = execCLIAt(addr, "cat", "", "/proc/clone")
 	if code != 0 || strings.TrimSpace(out) != "1" {
 		t.Fatalf("dragon cat /proc/clone = (%d, %q, %q), want id 1", code, out, errStr)
@@ -389,9 +425,10 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 
 	specBody := strings.Join([]string{
 		"name = cliapp",
-		"root = " + srcRoot,
+		"root = " + storeRef,
 		`exec = "/bin/worker ` + testCLIWorkerArg + `"`,
 		"mem_max = 64M",
+		"publish = cliapp:unix:/svc/listen/cli.sock",
 		"secret = secrets/cli.sops.yaml:token -> fd:3",
 		"ready = unix:/svc/listen/cli.sock 3s",
 		"",
@@ -408,6 +445,11 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("start /proc/1/ctl failed (%d): %s", code, errStr)
 	}
 
+	code, out, errStr = execCLIAt(addr, "cat", "", "/svc/cliapp")
+	if code != 0 || !strings.Contains(out, "unix ") {
+		t.Fatalf("cat /svc/cliapp = (%d, %q, %q)", code, out, errStr)
+	}
+
 	code, out, errStr = execCLIAt(addr, "cat", "", "/proc/1/status")
 	if code != 0 {
 		t.Fatalf("cat /proc/1/status failed (%d): %s", code, errStr)
@@ -419,7 +461,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	origPID := procSt.PID
 
 	// 9. Hitless `dragon cpu` restart: stop CPU daemon #1, verify workload PID stays alive,
-	//    start CPU daemon #2, and confirm /proc/1 is re-adopted with identical PID.
+	//    start CPU daemon #2, and confirm /proc/1 and /svc/cliapp are re-adopted with identical PID.
 	stopCPU1()
 	cpu1Stopped = true
 
@@ -433,6 +475,11 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("second dragon cpu banner missing adopted=1: %q", ready2)
 	}
 
+	code, out, errStr = execCLIAt(addr2, "cat", "", "/svc/cliapp")
+	if code != 0 || !strings.Contains(out, fmt.Sprintf("pid %d", origPID)) {
+		t.Fatalf("re-adopted /svc/cliapp = (%d, %q, %q)", code, out, errStr)
+	}
+
 	code, out, errStr = execCLIAt(addr2, "cat", "", "/proc/1/status")
 	if code != 0 {
 		t.Fatalf("re-adopted cat /proc/1/status failed (%d): %s", code, errStr)
@@ -442,7 +489,6 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("re-adopted status = (%+v, %v), want PID=%d running", adoptedSt, err, origPID)
 	}
 
-	// Signal USR1, stop gracefully, verify /proc/1/wait and /proc/1/stdout, then purge.
 	if code, _, errStr = execCLIAt(addr2, "write", "", "/proc/1/ctl", "signal", "USR1"); code != 0 {
 		t.Fatalf("signal USR1 failed (%d): %s", code, errStr)
 	}

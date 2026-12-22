@@ -427,6 +427,8 @@ func formatPermMode(mode uint32) string {
 	var b [10]byte
 	if mode&p9.DMDIR != 0 {
 		b[0] = 'd'
+	} else if mode&p9.DMSYMLINK != 0 {
+		b[0] = 'l'
 	} else {
 		b[0] = '-'
 	}

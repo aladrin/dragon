@@ -3,6 +3,7 @@ package cpu
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"runtime"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
+	"github.com/aladrin/dragon/internal/store"
+	"github.com/aladrin/dragon/internal/svc"
 	"github.com/aladrin/dragon/internal/transport"
 	"github.com/aladrin/dragon/internal/vfs"
 )
@@ -24,10 +27,13 @@ type Config struct {
 	ProcDir     string
 	RunDir      string
 	StoreDir    string
+	StoreAddr   string
 	CgroupRoot  string
 	Stager      string
 	SandboxMode sandbox.Mode
 	StopGrace   time.Duration
+	ClientTLS   *tls.Config
+	SelfAddrs   []string
 	MetricsFn   func() HostMetrics
 }
 
@@ -127,15 +133,17 @@ func ParseNodeStatus(line string) (NodeStatus, error) {
 	return st, nil
 }
 
-// Node manages the synthetic dragonfs(4) hierarchy and detached shim table for one CPU server.
+// Node manages the synthetic dragonfs(4) hierarchy, content-addressed /store,
+// local + cross-node /svc splicer, and detached shim table for one CPU server.
 type Node struct {
 	cfg       Config
 	startedAt time.Time
 	events    *vfs.Ring
+	store     *store.Store
+	svc       *svc.Registry
 	rootDir   *vfs.Dir
 	procDir   *vfs.Dir
 	svcDir    *vfs.Dir
-	storeDir  *vfs.Dir
 	tree      *vfs.Tree
 
 	closeOnce sync.Once
@@ -143,11 +151,13 @@ type Node struct {
 	bgCancel  context.CancelFunc
 	bgWG      sync.WaitGroup
 
-	mu     sync.Mutex
-	epoch  uint64
-	keeper string
-	nextID uint64
-	procs  map[string]*procSlot
+	mu        sync.Mutex
+	epoch     uint64
+	keeper    string
+	storeAddr string
+	clientTLS *tls.Config
+	nextID    uint64
+	procs     map[string]*procSlot
 }
 
 // NewNode initializes a stateless CPU server VFS rooted at /.
@@ -183,6 +193,12 @@ func NewNode(cfg Config) (*Node, error) {
 	if cfg.MetricsFn == nil {
 		cfg.MetricsFn = ReadHostMetrics
 	}
+	storeAddr := strings.TrimSpace(cfg.StoreAddr)
+	if storeAddr != "" {
+		if err := validateHostPort(storeAddr); err != nil {
+			return nil, fmt.Errorf("cpu: invalid store_addr %q: %w", storeAddr, err)
+		}
+	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
@@ -190,13 +206,22 @@ func NewNode(cfg Config) (*Node, error) {
 		cfg:       cfg,
 		startedAt: now,
 		events:    vfs.NewRing(vfs.DefaultRingSize),
+		store:     store.New(cfg.StoreDir),
 		svcDir:    vfs.NewDir("svc"),
-		storeDir:  vfs.NewDir("store"),
 		bgCtx:     bgCtx,
 		bgCancel:  bgCancel,
 		keeper:    "none",
+		storeAddr: storeAddr,
+		clientTLS: cfg.ClientTLS,
 		procs:     make(map[string]*procSlot),
 	}
+
+	n.svc = svc.NewRegistry(svc.Config{
+		ClientTLS: cfg.ClientTLS,
+		SelfAddrs: cfg.SelfAddrs,
+		OnEvent:   n.emitEvent,
+	})
+	n.svc.BindDir(n.svcDir)
 
 	n.procDir = vfs.NewDir("proc", n.newCloneEntry())
 	n.rootDir = vfs.NewDir("/",
@@ -207,7 +232,7 @@ func NewNode(cfg Config) (*Node, error) {
 		vfs.NewStreamFile("events", n.events, vfs.StreamReplay),
 		n.procDir,
 		n.svcDir,
-		n.storeDir,
+		n.store.VFS("store"),
 	)
 	n.tree = vfs.NewTree(n.rootDir)
 
@@ -218,14 +243,49 @@ func NewNode(cfg Config) (*Node, error) {
 // Tree returns the attachable 9P2000 synthetic filesystem for this CPU server.
 func (n *Node) Tree() *vfs.Tree { return n.tree }
 
+// Store returns the content-addressed artifact Store backing /store.
+func (n *Node) Store() *store.Store { return n.store }
+
+// Services returns the L4 /svc Registry for this CPU server.
+func (n *Node) Services() *svc.Registry { return n.svc }
+
+// SVCDialer returns the transport.SVCDialer serving inbound DRAGON/1 SVC streams.
+func (n *Node) SVCDialer() transport.SVCDialer { return n.svc.DialLocal }
+
+// SetSelfAddrs updates the local listener addresses skipped during remote /svc dials.
+func (n *Node) SetSelfAddrs(addrs ...string) { n.svc.SetSelfAddrs(addrs...) }
+
+// SetClientTLS updates the node-role mTLS configuration used for outbound 9P store
+// pulls and cross-node DRAGON/1 SVC stream splices.
+func (n *Node) SetClientTLS(tlsCfg *tls.Config) {
+	n.mu.Lock()
+	n.clientTLS = tlsCfg
+	n.mu.Unlock()
+	n.svc.SetClientTLS(tlsCfg)
+}
+
+// SetStoreAddr sets or clears ("") the upstream 9P2000 host:port used on /store cache misses.
+func (n *Node) SetStoreAddr(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "none" {
+		addr = ""
+	}
+	if addr != "" {
+		if err := validateHostPort(addr); err != nil {
+			return err
+		}
+	}
+	n.mu.Lock()
+	n.storeAddr = addr
+	n.mu.Unlock()
+	return nil
+}
+
 // ProcVFS returns the synthetic /proc directory.
 func (n *Node) ProcVFS() *vfs.Dir { return n.procDir }
 
 // SvcVFS returns the synthetic /svc directory.
 func (n *Node) SvcVFS() *vfs.Dir { return n.svcDir }
-
-// StoreVFS returns the synthetic /store directory.
-func (n *Node) StoreVFS() *vfs.Dir { return n.storeDir }
 
 // Status samples current host telemetry and returns the /status record.
 func (n *Node) Status() NodeStatus {
@@ -256,7 +316,8 @@ func (n *Node) Status() NodeStatus {
 }
 
 // Adopt scans cfg.ProcDir for surviving detached dragon shim instances, re-mounts
-// them under /proc/<id>, and advances the monotonic clone counter past adopted IDs.
+// them under /proc/<id>, re-binds their /svc publications and consumer sockets,
+// and advances the monotonic clone counter past adopted IDs.
 func (n *Node) Adopt(ctx context.Context) (int, error) {
 	clients, err := shim.Discover(ctx, n.cfg.ProcDir)
 	if err != nil {
@@ -272,12 +333,14 @@ func (n *Node) Adopt(ctx context.Context) (int, error) {
 	return adopted, nil
 }
 
-// Close detaches background shim event watchers and closes the node event ring
-// while leaving all detached dragon shim supervisors running hitlessly.
+// Close detaches background shim event watchers, closes local consumer splicing
+// listeners, and closes the node event ring while leaving all detached dragon
+// shim supervisors running hitlessly.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		n.bgCancel()
 		n.bgWG.Wait()
+		_ = n.svc.Close()
 		n.mu.Lock()
 		for _, slot := range n.procs {
 			slot.zeroSecrets()
@@ -342,6 +405,32 @@ func (n *Node) handleRootCtl(ctx context.Context, line string) error {
 		n.emitEvent("claim", fmt.Sprintf("epoch=%d keeper=%s peer=%s", nextEpoch, keeperID, peerID))
 		return nil
 
+	case "store":
+		if len(fields) != 2 {
+			return errors.New("usage: store <host:port|none>")
+		}
+		if err := n.SetStoreAddr(fields[1]); err != nil {
+			return fmt.Errorf("invalid store upstream %q: %w", fields[1], err)
+		}
+		target := fields[1]
+		if target == "" {
+			target = "none"
+		}
+		n.emitEvent("store_upstream", "addr="+target)
+		return nil
+
+	case "route":
+		if len(fields) < 3 {
+			return errors.New("usage: route <service> <host:port>...")
+		}
+		return n.svc.SetRoute(fields[1], fields[2:])
+
+	case "unroute":
+		if len(fields) != 2 {
+			return errors.New("usage: unroute <service>")
+		}
+		return n.svc.DeleteRoute(fields[1])
+
 	default:
 		return fmt.Errorf("unknown ctl command %q", fields[0])
 	}
@@ -356,7 +445,7 @@ func (n *Node) emitEvent(event, detail string) {
 	_ = n.events.WriteLine(fmt.Sprintf("ts=%d event=%s node=%s %s", ts, event, n.cfg.NodeID, detail))
 }
 
-func (n *Node) watchShimEvents(cli *shim.Client) context.CancelFunc {
+func (n *Node) watchShimEvents(slot *procSlot, cli *shim.Client) context.CancelFunc {
 	watchCtx, cancel := context.WithCancel(n.bgCtx)
 	rc, err := cli.Stream(watchCtx, shim.StreamEvents, true)
 	if err != nil {
@@ -375,6 +464,7 @@ func (n *Node) watchShimEvents(cli *shim.Client) context.CancelFunc {
 			if line == "" {
 				continue
 			}
+			n.syncSvcFromShimEvent(slot, line)
 			_ = n.events.WriteLine(fmt.Sprintf("%s node=%s", line, n.cfg.NodeID))
 		}
 	}()

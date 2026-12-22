@@ -46,6 +46,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runCPU(ctx, args[1:], stdout, stderr)
 	case "shim":
 		return runShim(ctx, args[1:], stdin, stdout, stderr)
+	case "store":
+		return runStore(ctx, args[1:], stdout, stderr)
 	case "ls":
 		return runLs(ctx, args[1:], stdout, stderr)
 	case "cat":
@@ -56,7 +58,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runTail(ctx, args[1:], stdout, stderr)
 	case "stat":
 		return runStat(ctx, args[1:], stdout, stderr)
-	case "keeper", "mount", "store":
+	case "keeper", "mount":
 		fmt.Fprintf(stderr, "dragon %s: not yet implemented\n", args[0])
 		return 1
 	default:
@@ -84,8 +86,7 @@ Built-in Zero-Mount 9P Client:
 
 VFS Mount & Packaging Helpers:
   dragon mount  <mountpoint>                        Mount keeper 9P tree via OS v9fs / FUSE helper
-  dragon store  pack <dir>                          Hash & import directory into /store/<sha256>
-  dragon store  gc                                  Prune unreferenced /store/<sha256> trees
+  dragon store  pack | verify | ls | gc             Content-addressed /store/<sha256> tools
   dragon ca     init | sign-node | sign-client      Offline Ed25519 TLS CA utility
 
 Meta:

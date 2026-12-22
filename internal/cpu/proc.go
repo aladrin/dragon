@@ -34,6 +34,7 @@ type procSlot struct {
 	mu            sync.Mutex
 	notifyCh      chan struct{}
 	purged        bool
+	fetching      bool
 	jobName       string
 	spec          *jobfile.Spec
 	specRaw       []byte
@@ -123,12 +124,10 @@ func (n *Node) adoptClient(ctx context.Context, cli *shim.Client) error {
 	slot.spec = spec
 	slot.specRaw = []byte(spec.Format())
 	slot.shimCli = cli
-	slot.stopWatch = n.watchShimEvents(cli)
 
 	n.mu.Lock()
 	if _, exists := n.procs[slot.id]; exists {
 		n.mu.Unlock()
-		slot.stopWatch()
 		return fmt.Errorf("cpu: duplicate proc slot %s", slot.id)
 	}
 	if num, perr := strconv.ParseUint(slot.id, 10, 64); perr == nil && num > n.nextID {
@@ -136,6 +135,14 @@ func (n *Node) adoptClient(ctx context.Context, cli *shim.Client) error {
 	}
 	n.procs[slot.id] = slot
 	n.mu.Unlock()
+
+	if st.State == shim.StateRunning || st.State == shim.State("starting") {
+		_ = n.bindSlotConsumers(slot.id, spec)
+	}
+	if st.State == shim.StateRunning && st.PID > 0 {
+		_ = n.publishSlotServices(slot, st.PID)
+	}
+	slot.stopWatch = n.watchShimEvents(slot, cli)
 
 	_ = n.procDir.Add(slot.dir)
 	n.emitEvent("proc_adopt", fmt.Sprintf("id=%s job=%s state=%s pid=%d", slot.id, st.Job, st.State, st.PID))
@@ -210,7 +217,7 @@ func (s *procSlot) setSpecBytes(next []byte) error {
 	if s.purged {
 		return p9.ErrNotFound
 	}
-	if s.shimCli != nil {
+	if s.shimCli != nil || s.fetching {
 		return fmt.Errorf("cpu: cannot modify spec of active slot %s (allocate /proc/clone)", s.id)
 	}
 	s.spec = parsed
@@ -241,21 +248,27 @@ func (s *procSlot) handleCtl(ctx context.Context, line string) error {
 		if len(fields) != 1 {
 			return errors.New("usage: stop")
 		}
+		s.node.svc.UnpublishProc(s.id)
 		cli := s.client()
-		if cli == nil {
-			return nil
+		var err error
+		if cli != nil {
+			err = cli.Stop(ctx)
 		}
-		return cli.Stop(ctx)
+		s.node.svc.UnbindConsumers(s.id)
+		return err
 
 	case "kill":
 		if len(fields) != 1 {
 			return errors.New("usage: kill")
 		}
+		s.node.svc.UnpublishProc(s.id)
 		cli := s.client()
-		if cli == nil {
-			return nil
+		var err error
+		if cli != nil {
+			err = cli.Kill(ctx)
 		}
-		return cli.Kill(ctx)
+		s.node.svc.UnbindConsumers(s.id)
+		return err
 
 	case "signal":
 		if len(fields) != 2 {
@@ -288,7 +301,7 @@ func (s *procSlot) handleCtl(ctx context.Context, line string) error {
 		if s.purged {
 			return p9.ErrNotFound
 		}
-		if s.shimCli != nil {
+		if s.shimCli != nil || s.fetching {
 			return fmt.Errorf("cpu: cannot rename active slot %s", s.id)
 		}
 		s.jobName = fields[1]
@@ -322,7 +335,7 @@ func (s *procSlot) stageSecret(target, b64 string) error {
 		sandbox.ZeroBytes(raw)
 		return p9.ErrNotFound
 	}
-	if s.shimCli != nil {
+	if s.shimCli != nil || s.fetching {
 		sandbox.ZeroBytes(raw)
 		return fmt.Errorf("cpu: cannot stage secrets on active slot %s", s.id)
 	}
@@ -399,6 +412,13 @@ func (s *procSlot) start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	if cli == nil {
+		if err := s.node.ensureStoreRoot(ctx, s, spec); err != nil {
+			for i := range payloads {
+				sandbox.ZeroBytes(payloads[i].Data)
+			}
+			return err
+		}
+
 		encodedSecrets := shim.EncodeSecrets(payloads)
 		for i := range payloads {
 			sandbox.ZeroBytes(payloads[i].Data)
@@ -433,14 +453,33 @@ func (s *procSlot) start(ctx context.Context) error {
 		}
 		s.zeroSecretsLocked()
 		s.shimCli = spawned
-		s.stopWatch = s.node.watchShimEvents(spawned)
+		s.stopWatch = s.node.watchShimEvents(s, spawned)
 		s.broadcastLocked()
 		cli = spawned
 		s.mu.Unlock()
 	}
 
-	_, err := cli.Start(ctx)
-	return err
+	// Bind /svc consumer sockets inside the prepared sandbox root prior to
+	// launching the child process and running its readiness check.
+	if err := s.node.bindSlotConsumers(s.id, spec); err != nil {
+		return err
+	}
+
+	st, err := cli.Start(ctx)
+	if err != nil {
+		s.node.svc.UnpublishProc(s.id)
+		s.node.svc.UnbindConsumers(s.id)
+		return err
+	}
+	if st.State == shim.StateRunning && st.PID > 0 {
+		if pubErr := s.node.publishSlotServices(s, st.PID); pubErr != nil {
+			_ = cli.Stop(context.Background())
+			s.node.svc.UnpublishProc(s.id)
+			s.node.svc.UnbindConsumers(s.id)
+			return pubErr
+		}
+	}
+	return nil
 }
 
 func (s *procSlot) purge(ctx context.Context) error {
@@ -460,6 +499,8 @@ func (s *procSlot) purge(ctx context.Context) error {
 	if stopWatch != nil {
 		stopWatch()
 	}
+	s.node.svc.UnpublishProc(s.id)
+	s.node.svc.UnbindConsumers(s.id)
 
 	s.node.mu.Lock()
 	delete(s.node.procs, s.id)
@@ -482,6 +523,7 @@ func (s *procSlot) renderStatus(ctx context.Context) (string, error) {
 		return "", p9.ErrNotFound
 	}
 	cli := s.shimCli
+	fetching := s.fetching
 	job := s.jobName
 	spec := s.spec
 	s.mu.Unlock()
@@ -503,10 +545,14 @@ func (s *procSlot) renderStatus(ctx context.Context) (string, error) {
 		root = spec.Root
 		maxMemMB = spec.MemMax / (1 << 20)
 	}
+	state := shim.StateAlloc
+	if fetching {
+		state = shim.State("fetching")
+	}
 	st := shim.Status{
 		ID:       s.id,
 		Job:      job,
-		State:    shim.StateAlloc,
+		State:    state,
 		Root:     root,
 		MaxMemMB: maxMemMB,
 	}
@@ -520,6 +566,7 @@ func (s *procSlot) renderNS(ctx context.Context) ([]byte, error) {
 		return nil, p9.ErrNotFound
 	}
 	cli := s.shimCli
+	fetching := s.fetching
 	job := s.jobName
 	spec := s.spec
 	s.mu.Unlock()
@@ -527,8 +574,12 @@ func (s *procSlot) renderNS(ctx context.Context) ([]byte, error) {
 	if cli != nil {
 		return cli.NS(ctx)
 	}
+	stateStr := "alloc"
+	if fetching {
+		stateStr = "fetching"
+	}
 	if spec == nil {
-		return []byte(fmt.Sprintf("id=%s\nstate=alloc\n", s.id)), nil
+		return []byte(fmt.Sprintf("id=%s\nstate=%s\n", s.id, stateStr)), nil
 	}
 	if job == "" {
 		job = spec.Name
@@ -543,7 +594,7 @@ func (s *procSlot) renderNS(ctx context.Context) ([]byte, error) {
 	}
 	kv("id", s.id)
 	kv("job", job)
-	kv("state", "alloc")
+	kv("state", stateStr)
 	kv("mode", string(s.node.cfg.SandboxMode))
 	kv("stager", s.node.cfg.Stager)
 	kv("root", spec.Root)

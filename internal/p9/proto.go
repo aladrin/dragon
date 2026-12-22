@@ -71,23 +71,25 @@ const (
 
 // Qid.Type bit flags.
 const (
-	QTDIR    uint8 = 0x80
-	QTAPPEND uint8 = 0x40
-	QTEXCL   uint8 = 0x20
-	QTMOUNT  uint8 = 0x10
-	QTAUTH   uint8 = 0x08
-	QTTMP    uint8 = 0x04
-	QTFILE   uint8 = 0x00
+	QTDIR     uint8 = 0x80
+	QTAPPEND  uint8 = 0x40
+	QTEXCL    uint8 = 0x20
+	QTMOUNT   uint8 = 0x10
+	QTAUTH    uint8 = 0x08
+	QTTMP     uint8 = 0x04
+	QTSYMLINK uint8 = 0x02
+	QTFILE    uint8 = 0x00
 )
 
 // Dir.Mode upper permission/attribute bits.
 const (
-	DMDIR    uint32 = 0x80000000
-	DMAPPEND uint32 = 0x40000000
-	DMEXCL   uint32 = 0x20000000
-	DMMOUNT  uint32 = 0x10000000
-	DMAUTH   uint32 = 0x08000000
-	DMTMP    uint32 = 0x04000000
+	DMDIR     uint32 = 0x80000000
+	DMAPPEND  uint32 = 0x40000000
+	DMEXCL    uint32 = 0x20000000
+	DMMOUNT   uint32 = 0x10000000
+	DMAUTH    uint32 = 0x08000000
+	DMTMP     uint32 = 0x04000000
+	DMSYMLINK uint32 = 0x02000000
 )
 
 // Open and Create mode flags.

@@ -37,6 +37,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	procDirFlag := fs.String("proc-dir", envOr("DRAGON_PROC_DIR", shim.DefaultProcDir), "Shim UNIX control socket directory ($DRAGON_PROC_DIR)")
 	runDirFlag := fs.String("run-dir", envOr("DRAGON_RUN_DIR", sandbox.DefaultRunDir), "Per-process sandbox runtime directory ($DRAGON_RUN_DIR)")
 	storeDirFlag := fs.String("store-dir", envOr("DRAGON_STORE_DIR", sandbox.DefaultStoreDir), "Content-addressed /store directory ($DRAGON_STORE_DIR)")
+	storeAddrFlag := fs.String("store-addr", os.Getenv("DRAGON_STORE_ADDR"), "Optional upstream 9P2000 host:port for /store cache misses ($DRAGON_STORE_ADDR)")
 	cgroupFlag := fs.String("cgroup-root", envOr("DRAGON_CGROUP_ROOT", sandbox.DefaultCgroupRoot), "Linux cgroupsv2 hierarchy root ($DRAGON_CGROUP_ROOT)")
 	stagerFlag := fs.String("stager", envOr("DRAGON_STAGER", "ffs2"), "Root stager backend ($DRAGON_STAGER)")
 	modeFlag := fs.String("sandbox-mode", envOr("DRAGON_SANDBOX_MODE", string(sandbox.ModeStrict)), "Sandbox isolation mode: strict or host ($DRAGON_SANDBOX_MODE)")
@@ -83,16 +84,23 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		applyConf("proc-dir", "proc_dir", procDirFlag)
 		applyConf("run-dir", "run_dir", runDirFlag)
 		applyConf("store-dir", "store_dir", storeDirFlag)
+		applyConf("store-addr", "store_addr", storeAddrFlag)
 		applyConf("cgroup-root", "cgroup_root", cgroupFlag)
 		applyConf("stager", "stager", stagerFlag)
 		applyConf("sandbox-mode", "sandbox_mode", modeFlag)
 	}
 
-	srvTLS, err := transport.LoadServerTLS(transport.TLSFiles{
+	tlsFiles := transport.TLSFiles{
 		CACertPath: *caFlag,
 		CertPath:   *certFlag,
 		KeyPath:    *keyFlag,
-	})
+	}
+	srvTLS, err := transport.LoadServerTLS(tlsFiles)
+	if err != nil {
+		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
+		return 1
+	}
+	cliTLS, err := transport.LoadClientTLS(tlsFiles)
 	if err != nil {
 		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
 		return 1
@@ -117,9 +125,11 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ProcDir:     *procDirFlag,
 		RunDir:      *runDirFlag,
 		StoreDir:    *storeDirFlag,
+		StoreAddr:   *storeAddrFlag,
 		CgroupRoot:  *cgroupFlag,
 		Stager:      *stagerFlag,
 		SandboxMode: sandbox.Mode(strings.TrimSpace(*modeFlag)),
+		ClientTLS:   cliTLS,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
@@ -135,8 +145,9 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	p9Srv := p9.NewServer(node.Tree(), p9.ServerConfig{})
 	muxSrv, err := transport.NewServer(transport.ServerConfig{
-		TLS: srvTLS,
-		P9:  p9Srv,
+		TLS:       srvTLS,
+		P9:        p9Srv,
+		SVCDialer: node.SVCDialer(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
@@ -149,6 +160,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dragon cpu: listen %s: %v\n", *listenFlag, err)
 		return 1
 	}
+	node.SetSelfAddrs(*listenFlag, ln.Addr().String())
 
 	fmt.Fprintf(stdout, "node=%s addr=%s adopted=%d state=ready version=%s\n",
 		nodeID,
