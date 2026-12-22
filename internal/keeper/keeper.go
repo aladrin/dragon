@@ -241,6 +241,46 @@ func (k *Keeper) triggerReconcile() {
 	}
 }
 
+// LiveStoreHashes collects all /store/<sha256> digests referenced by loaded
+// /jobs/*/spec definitions and active /nodes/*/proc/* workloads.
+func (k *Keeper) LiveStoreHashes(ctx context.Context) map[string]struct{} {
+	keep := make(map[string]struct{})
+	for _, mj := range k.sortedJobs() {
+		spec, _, _, _ := mj.getSpec()
+		if spec != nil {
+			if h, ok := spec.StoreHash(); ok {
+				keep[h] = struct{}{}
+			}
+		}
+	}
+	if snap, err := k.collectClusterSnapshot(ctx); err == nil {
+		for _, ns := range snap.nodes {
+			for _, lp := range ns.procs {
+				if h, perr := store.ParseStoreRef(lp.status.Root); perr == nil {
+					keep[h] = struct{}{}
+				}
+			}
+		}
+	}
+	return keep
+}
+
+// GCStore prunes unreferenced /store/<sha256> trees from the keeper's authoritative store.
+func (k *Keeper) GCStore(ctx context.Context, grace time.Duration, dryRun bool) (store.GCResult, error) {
+	if err := k.ensureNotFenced(); err != nil {
+		return store.GCResult{}, err
+	}
+	res, err := k.store.GC(ctx, store.GCOptions{
+		Keep:   k.LiveStoreHashes(ctx),
+		Grace:  grace,
+		DryRun: dryRun,
+	})
+	if err == nil {
+		k.emitEvent("store_gc", fmt.Sprintf("removed=%d kept=%d", len(res.Removed), len(res.Kept)))
+	}
+	return res, err
+}
+
 // Status computes the live 1-line fleet /status summary.
 func (k *Keeper) Status(ctx context.Context) KeeperStatus {
 	snap, _ := k.collectClusterSnapshot(ctx)
@@ -386,6 +426,23 @@ func (k *Keeper) handleRootCtl(ctx context.Context, line string) error {
 			return errors.New("usage: create <jobname>")
 		}
 		_, err := k.ensureJobSlot(fields[1])
+		return err
+
+	case "gc":
+		if len(fields) > 2 {
+			return errors.New("usage: gc [grace-duration]")
+		}
+		grace := store.DefaultGCGrace
+		if len(fields) == 2 {
+			d, err := time.ParseDuration(fields[1])
+			if err != nil || d < 0 {
+				return fmt.Errorf("invalid gc grace duration %q", fields[1])
+			}
+			grace = d
+		}
+		k.opMu.Lock()
+		_, err := k.GCStore(ctx, grace, false)
+		k.opMu.Unlock()
 		return err
 
 	default:

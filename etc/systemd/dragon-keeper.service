@@ -1,0 +1,15 @@
+[Unit]
+Description=dragon stateless 9P2000 fleet keeper and reconciler
+Documentation=man:dragon(8) man:dragonfs(4) man:jobfile(5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/dragon keeper -config /etc/dragon/keeper.conf
+Restart=always
+RestartSec=2s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -271,29 +271,42 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	}
 }
 
-// Dial9P establishes an mTLS 1.3 connection to addr, sends the DRAGON/1 9P2000
-// preamble, and negotiates a multiplexed p9.Client session.
-func Dial9P(ctx context.Context, addr string, tlsCfg *tls.Config, cliCfg p9.ClientConfig) (*p9.Client, PeerInfo, error) {
+// Dial9PRaw establishes an mTLS 1.3 connection to addr, sends the DRAGON/1 9P2000
+// preamble, and returns the raw *tls.Conn ready for 9P2000 wire frames (used by
+// both p9.Client and OS v9fs / 9pfuse mount bridges).
+func Dial9PRaw(ctx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn, PeerInfo, error) {
 	if tlsCfg == nil {
 		return nil, PeerInfo{}, errors.New("transport: nil TLS config")
 	}
 	if addr == "" {
 		addr = DefaultAddr
 	}
-	if cliCfg.Uname == "" && len(tlsCfg.Certificates) > 0 && tlsCfg.Certificates[0].Leaf != nil {
-		cliCfg.Uname = tlsCfg.Certificates[0].Leaf.Subject.CommonName
-	}
-
 	tlsConn, peer, err := dialTLS(ctx, addr, tlsCfg)
 	if err != nil {
 		return nil, PeerInfo{}, err
 	}
-
 	if err := withContextIO(ctx, tlsConn, DefaultPreambleTimeout, func() error {
 		_, werr := io.WriteString(tlsConn, Preamble9P2000+"\n")
 		return werr
 	}); err != nil {
 		_ = tlsConn.Close()
+		return nil, PeerInfo{}, err
+	}
+	return tlsConn, peer, nil
+}
+
+// Dial9P establishes an mTLS 1.3 connection to addr, sends the DRAGON/1 9P2000
+// preamble, and negotiates a multiplexed p9.Client session.
+func Dial9P(ctx context.Context, addr string, tlsCfg *tls.Config, cliCfg p9.ClientConfig) (*p9.Client, PeerInfo, error) {
+	if tlsCfg == nil {
+		return nil, PeerInfo{}, errors.New("transport: nil TLS config")
+	}
+	if cliCfg.Uname == "" && len(tlsCfg.Certificates) > 0 && tlsCfg.Certificates[0].Leaf != nil {
+		cliCfg.Uname = tlsCfg.Certificates[0].Leaf.Subject.CommonName
+	}
+
+	tlsConn, peer, err := Dial9PRaw(ctx, addr, tlsCfg)
+	if err != nil {
 		return nil, PeerInfo{}, err
 	}
 
@@ -367,6 +380,9 @@ func dialTLS(ctx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn, P
 }
 
 func withContextIO(ctx context.Context, conn *tls.Conn, timeout time.Duration, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	deadline := time.Now().Add(timeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -375,24 +391,34 @@ func withContextIO(ctx context.Context, conn *tls.Conn, timeout time.Duration, f
 		return err
 	}
 
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
+	var mu sync.Mutex
+	finished := false
+	stopAbort := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		if !finished {
+			_ = conn.SetDeadline(time.Now())
 		}
-	}()
+		mu.Unlock()
+	})
 
 	err := fn()
-	close(done)
+
+	stopAbort()
+	mu.Lock()
+	finished = true
+	var clearErr error
+	if err == nil {
+		clearErr = conn.SetDeadline(time.Time{})
+	}
+	mu.Unlock()
+
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		return err
 	}
-	return conn.SetDeadline(time.Time{})
+	return clearErr
 }
 
 // readLineBounded reads a single LF-terminated line up to maxBytes without

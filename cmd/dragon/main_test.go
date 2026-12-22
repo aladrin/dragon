@@ -18,6 +18,7 @@ import (
 
 	"github.com/aladrin/dragon"
 	"github.com/aladrin/dragon/internal/cpu"
+	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
 	"github.com/aladrin/dragon/internal/store"
@@ -113,11 +114,20 @@ func TestCLIDispatch(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	if code := run([]string{"mount"}, &out, &errOut); code != 1 {
-		t.Fatalf("stub command exit = %d, want 1", code)
+	if code := run([]string{"mount", "-h"}, &out, &errOut); code != 0 {
+		t.Fatalf("mount -h exit = %d, want 0", code)
 	}
-	if !strings.Contains(errOut.String(), "not yet implemented") {
-		t.Fatalf("stub stderr = %q, want not yet implemented", errOut.String())
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"mount"}, &out, &errOut); code != 2 {
+		t.Fatalf("mount missing-arg exit = %d, want 2", code)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"store", "gc", "-h"}, &out, &errOut); code != 0 {
+		t.Fatalf("store gc -h exit = %d, want 0", code)
 	}
 
 	out.Reset()
@@ -235,7 +245,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("Symlink worker: %v", err)
 	}
 
-	// Pack artifact into /store/<sha256> via `dragon store pack` and verify via `dragon store verify`.
+	// Pack artifact into /store/<sha256> via `dragon store pack`, plus an unused artifact for `store gc`.
 	var packOut, packErr bytes.Buffer
 	if code := run([]string{"store", "pack", "-store-dir", storeDir, srcRoot}, &packOut, &packErr); code != 0 {
 		t.Fatalf("dragon store pack failed (%d): %s", code, packErr.String())
@@ -244,15 +254,22 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	if !strings.HasPrefix(storeRef, "/store/") {
 		t.Fatalf("unexpected store pack output %q", storeRef)
 	}
+
+	unusedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(unusedDir, "unused.txt"), []byte("prune-me\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile unused: %v", err)
+	}
+	packOut.Reset()
+	packErr.Reset()
+	if code := run([]string{"store", "pack", "-store-dir", storeDir, unusedDir}, &packOut, &packErr); code != 0 {
+		t.Fatalf("pack unused failed (%d): %s", code, packErr.String())
+	}
+	unusedRef := strings.TrimSpace(packOut.String())
+
 	packOut.Reset()
 	packErr.Reset()
 	if code := run([]string{"store", "verify", "-store-dir", storeDir, storeRef}, &packOut, &packErr); code != 0 {
 		t.Fatalf("dragon store verify failed (%d): %s", code, packErr.String())
-	}
-	packOut.Reset()
-	packErr.Reset()
-	if code := run([]string{"store", "ls", "-store-dir", storeDir}, &packOut, &packErr); code != 0 || strings.TrimSpace(packOut.String()) != storeRef {
-		t.Fatalf("dragon store ls = (%d, %q, %q), want %q", code, packOut.String(), packErr.String(), storeRef)
 	}
 
 	// 1. Provision Ed25519 Root CA, cpu01 node cert, and op01 operator cert via `dragon ca`.
@@ -350,7 +367,42 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		return code, out.String(), errOut.String()
 	}
 
-	// 3. Verify `dragon ls` on `/` and `/store/<sha256>/bin`.
+	// 3. Verify `dragon mount -backend unix` bridges raw 9P2000 over mTLS cleanly.
+	mountSock := filepath.Join(rtBase, "mnt.sock")
+	mntCtx, mntCancel := context.WithCancel(context.Background())
+	mntOut := newSyncBuffer()
+	mntErr := newSyncBuffer()
+	mntDone := make(chan int, 1)
+	mntArgv := append([]string{"mount"}, cliFlags(addr)...)
+	mntArgv = append(mntArgv, "-backend", "unix", mountSock)
+	go func() {
+		mntDone <- runContext(mntCtx, mntArgv, nil, mntOut, mntErr)
+	}()
+	mntOut.waitContains(t, "state=mounted", 3*time.Second)
+
+	uConn, err := net.Dial("unix", mountSock)
+	if err != nil {
+		mntCancel()
+		t.Fatalf("Dial mountSock: %v", err)
+	}
+	uCli, err := p9.NewClient(context.Background(), uConn, p9.ClientConfig{})
+	if err != nil {
+		_ = uConn.Close()
+		mntCancel()
+		t.Fatalf("p9.NewClient(mountSock): %v", err)
+	}
+	mntStBytes, err := uCli.ReadFile(context.Background(), "/status")
+	_ = uCli.Close()
+	if err != nil || !strings.Contains(string(mntStBytes), "node=cpu01") {
+		mntCancel()
+		t.Fatalf("mountSock ReadFile(/status) = (%q, %v)", string(mntStBytes), err)
+	}
+	mntCancel()
+	if mCode := <-mntDone; mCode != 0 {
+		t.Fatalf("dragon mount exit = %d, err = %s", mCode, mntErr.String())
+	}
+
+	// 4. Verify `dragon ls` on `/` and `/store/<sha256>/bin`.
 	code, out, errStr := execCLIAt(addr, "ls", "", "/")
 	if code != 0 {
 		t.Fatalf("dragon ls / failed (%d): %s", code, errStr)
@@ -364,13 +416,12 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("dragon ls -l %s/bin failed (%d): out=%q err=%q", storeRef, code, out, errStr)
 	}
 
-	// 4. Verify `dragon stat /status /ctl`.
+	// 5. Verify `dragon stat /status /ctl`, `cat /status`, and `tail -n 1 /status`.
 	code, out, errStr = execCLIAt(addr, "stat", "", "/status", "/ctl")
 	if code != 0 || !strings.Contains(out, "path=/status") || !strings.Contains(out, "path=/ctl") {
 		t.Fatalf("dragon stat failed (%d): out=%q err=%q", code, out, errStr)
 	}
 
-	// 5. Verify canonical 1-line `dragon cat /status` and `dragon tail -n 1 /status`.
 	code, out, errStr = execCLIAt(addr, "cat", "", "/status")
 	if code != 0 {
 		t.Fatalf("dragon cat /status failed (%d): %s", code, errStr)
@@ -453,6 +504,26 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	}
 	if code, _, errStr = execCLIAt(addr, "write", "", "/proc/1/ctl", "start"); code != 0 {
 		t.Fatalf("start /proc/1/ctl failed (%d): %s", code, errStr)
+	}
+
+	// Verify `dragon store gc` prunes unusedRef while protecting live storeRef referenced by /proc/1!
+	var gcOut, gcErr bytes.Buffer
+	if code := run([]string{
+		"store", "gc",
+		"-store-dir", storeDir,
+		"-proc-dir", procDir,
+		"-jobs-dir", filepath.Join(rtBase, "no-jobs"),
+		"-grace", "0s",
+	}, &gcOut, &gcErr); code != 0 {
+		t.Fatalf("dragon store gc failed (%d): %s", code, gcErr.String())
+	}
+	if strings.TrimSpace(gcOut.String()) != unusedRef {
+		t.Fatalf("dragon store gc output = %q, want %q", gcOut.String(), unusedRef)
+	}
+	packOut.Reset()
+	packErr.Reset()
+	if code := run([]string{"store", "ls", "-store-dir", storeDir}, &packOut, &packErr); code != 0 || strings.TrimSpace(packOut.String()) != storeRef {
+		t.Fatalf("post-gc store ls = (%d, %q, %q), want %q", code, packOut.String(), packErr.String(), storeRef)
 	}
 
 	code, out, errStr = execCLIAt(addr, "cat", "", "/svc/cliapp")

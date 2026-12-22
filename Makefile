@@ -7,6 +7,7 @@ GOFMT       ?= gofmt
 INSTALL     ?= install
 PREFIX      ?= /usr/local
 SBINDIR     ?= $(PREFIX)/sbin
+MANDIR      ?= $(PREFIX)/share/man
 BINARY      ?= dragon
 LDFLAGS     ?= -s -w
 
@@ -95,9 +96,16 @@ install:
 	@if [ ! -f "$(BINARY)" ]; then "$(MAKE)" build; fi
 	"$(INSTALL)" -d -m 0755 "$(DESTDIR)$(SBINDIR)"
 	"$(INSTALL)" -m 0755 "$(BINARY)" "$(DESTDIR)$(SBINDIR)/$(BINARY)"
+	"$(INSTALL)" -d -m 0755 "$(DESTDIR)$(MANDIR)/man4" "$(DESTDIR)$(MANDIR)/man5" "$(DESTDIR)$(MANDIR)/man8"
+	"$(INSTALL)" -m 0644 man/dragonfs.4 "$(DESTDIR)$(MANDIR)/man4/dragonfs.4"
+	"$(INSTALL)" -m 0644 man/jobfile.5 "$(DESTDIR)$(MANDIR)/man5/jobfile.5"
+	"$(INSTALL)" -m 0644 man/dragon.8 "$(DESTDIR)$(MANDIR)/man8/dragon.8"
 
 uninstall:
 	rm -f "$(DESTDIR)$(SBINDIR)/$(BINARY)"
+	rm -f "$(DESTDIR)$(MANDIR)/man4/dragonfs.4"
+	rm -f "$(DESTDIR)$(MANDIR)/man5/jobfile.5"
+	rm -f "$(DESTDIR)$(MANDIR)/man8/dragon.8"
 
 clean:
 	rm -f "$(BINARY)"
@@ -115,6 +123,6 @@ help:
 	@echo "  fmt            Format Go sources in place with gofmt"
 	@echo "  tidy           Synchronize go.mod and go.sum via go mod tidy"
 	@echo "  hooks          Configure Git core.hooksPath = .githooks"
-	@echo "  install        Install dragon to DESTDIR/SBINDIR/dragon"
-	@echo "  uninstall      Remove DESTDIR/SBINDIR/dragon"
+	@echo "  install        Install dragon and manpages to DESTDIR/PREFIX"
+	@echo "  uninstall      Remove dragon and manpages from DESTDIR/PREFIX"
 	@echo "  clean          Remove compiled dragon binary and scratch artifacts"

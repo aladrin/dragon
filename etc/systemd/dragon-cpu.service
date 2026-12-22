@@ -1,0 +1,20 @@
+[Unit]
+Description=dragon stateless 9P2000 CPU server
+Documentation=man:dragon(8) man:dragonfs(4) man:jobfile(5)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/dragon cpu -config /etc/dragon/cpu.conf
+Restart=always
+RestartSec=2s
+# KillMode=process preserves detached 'dragon shim' supervisors across daemon upgrades.
+KillMode=process
+Delegate=yes
+TasksMax=infinity
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

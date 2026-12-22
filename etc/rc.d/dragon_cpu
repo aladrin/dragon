@@ -1,0 +1,13 @@
+#!/bin/ksh
+
+daemon="/usr/local/sbin/dragon"
+daemon_flags="cpu -config /etc/dragon/cpu.conf"
+
+. /etc/rc.d/rc.subr
+
+# Match only 'dragon cpu' so detached 'dragon shim <id>' supervisors survive restarts.
+pexp="${daemon} cpu( .*)?"
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

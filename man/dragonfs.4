@@ -1,0 +1,99 @@
+.Dd December 22, 2026
+.Dt DRAGONFS 4
+.Os
+.Sh NAME
+.Nm dragonfs
+.Nd synthetic 9P2000 control, telemetry, and artifact filesystem exported by dragon
+.Sh DESCRIPTION
+Both
+.Nm dragon Cm cpu
+and
+.Nm dragon Cm keeper
+export plain UTF-8 synthetic filesystems over 9P2000 negotiated at
+.Ql msize = 1048576
+(1 MiB).
+Control files execute synchronously: a
+.Ql Twrite
+blocks until the requested state transition succeeds or returns a descriptive
+9P2000
+.Ql Rerror
+string.
+.Ss CPU Server Hierarchy
+.Bl -tag -width "/proc/<id>/status" -compact
+.It Pa /status
+Single-line fixed-column node telemetry, epoch, and active process count.
+.It Pa /ctl
+Accepts
+.Ql claim <epoch> <keeper> ,
+.Ql store <host:port|none> ,
+.Ql route <svc> <host:port>... ,
+.Ql unroute <svc> ,
+and
+.Ql gc [grace] .
+.It Pa /events
+Non-blocking 256 KiB ring-buffer stream of lifecycle transitions.
+.It Pa /proc/clone
+Reading allocates a new slot ID; writing loads its
+.Xr jobfile 5
+spec directly.
+.It Pa /proc/<id>/ctl
+Accepts
+.Ql start ,
+.Ql stop ,
+.Ql kill ,
+.Ql signal <SIG> ,
+.Ql purge ,
+.Ql job <name> ,
+and
+.Ql secret <target> <base64> .
+.It Pa /proc/<id>/status
+Single-line supervisor state, PID, RSS, and restart count.
+.It Pa /proc/<id>/stdout , /proc/<id>/stderr
+Live ring-buffered workload output streams supporting 9P2000
+.Ql Tflush .
+.It Pa /proc/<id>/wait
+Blocks until process exit and returns
+.Ql <id> <code> <reason> .
+.It Pa /svc/<name>
+Local published L4 endpoints formatted as
+.Ql <proto> <target> pid <pid> .
+.It Pa /store/<sha256>/
+Read-only content-addressed artifact tree.
+.El
+.Ss Keeper Fleet Hierarchy
+.Bl -tag -width "/jobs/<name>/status" -compact
+.It Pa /status
+Single-line fleet health, epoch, node counts, and replica convergence summary.
+.It Pa /ctl
+Accepts
+.Ql reconcile ,
+.Ql reload ,
+.Ql drain <node> ,
+.Ql undrain <node> ,
+.Ql create <job> ,
+and
+.Ql gc [grace] .
+.It Pa /nodes/<host>/...
+Live passthrough 9P2000 mount of each managed CPU server.
+.It Pa /svc/<name>
+Converged fleet service placement table.
+.It Pa /jobs/<name>/spec
+Canonical
+.Xr jobfile 5
+specification persisted on the keeper.
+.It Pa /jobs/<name>/ctl
+Accepts
+.Ql apply ,
+.Ql start ,
+.Ql stop ,
+.Ql restart ,
+and
+.Ql scale <n> .
+.It Pa /jobs/<name>/<replica>/...
+Live passthrough union view into the hosting CPU server's
+.Pa /proc/<id>/
+directory.
+.El
+.Sh SEE ALSO
+.Xr jobfile 5 ,
+.Xr dragon 8

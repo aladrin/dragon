@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aladrin/dragon/internal/jobfile"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
 	"github.com/aladrin/dragon/internal/store"
@@ -333,6 +334,61 @@ func (n *Node) Adopt(ctx context.Context) (int, error) {
 	return adopted, nil
 }
 
+// LiveStoreHashes returns all /store/<sha256> digests referenced by tracked slots
+// or detached shim instances in cfg.ProcDir.
+func (n *Node) LiveStoreHashes(ctx context.Context) map[string]struct{} {
+	keep := make(map[string]struct{})
+
+	n.mu.Lock()
+	slots := make([]*procSlot, 0, len(n.procs))
+	for _, slot := range n.procs {
+		slots = append(slots, slot)
+	}
+	n.mu.Unlock()
+
+	for _, slot := range slots {
+		slot.mu.Lock()
+		spec := slot.spec
+		slot.mu.Unlock()
+		if spec != nil {
+			if h, ok := spec.StoreHash(); ok {
+				keep[h] = struct{}{}
+			}
+		}
+	}
+
+	if clients, err := shim.Discover(ctx, n.cfg.ProcDir); err == nil {
+		for _, cli := range clients {
+			if st, serr := cli.Status(ctx); serr == nil {
+				if h, perr := store.ParseStoreRef(st.Root); perr == nil {
+					keep[h] = struct{}{}
+				}
+			}
+			if raw, rerr := cli.Spec(ctx); rerr == nil {
+				if parsed, jerr := jobfile.Parse(raw); jerr == nil {
+					if h, ok := parsed.StoreHash(); ok {
+						keep[h] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return keep
+}
+
+// GCStore prunes unreferenced /store/<sha256> trees older than grace.
+func (n *Node) GCStore(ctx context.Context, grace time.Duration, dryRun bool) (store.GCResult, error) {
+	res, err := n.store.GC(ctx, store.GCOptions{
+		Keep:   n.LiveStoreHashes(ctx),
+		Grace:  grace,
+		DryRun: dryRun,
+	})
+	if err == nil {
+		n.emitEvent("store_gc", fmt.Sprintf("removed=%d kept=%d", len(res.Removed), len(res.Kept)))
+	}
+	return res, err
+}
+
 // Close detaches background shim event watchers, closes local consumer splicing
 // listeners, and closes the node event ring while leaving all detached dragon
 // shim supervisors running hitlessly.
@@ -430,6 +486,21 @@ func (n *Node) handleRootCtl(ctx context.Context, line string) error {
 			return errors.New("usage: unroute <service>")
 		}
 		return n.svc.DeleteRoute(fields[1])
+
+	case "gc":
+		if len(fields) > 2 {
+			return errors.New("usage: gc [grace-duration]")
+		}
+		grace := store.DefaultGCGrace
+		if len(fields) == 2 {
+			d, err := time.ParseDuration(fields[1])
+			if err != nil || d < 0 {
+				return fmt.Errorf("invalid gc grace duration %q", fields[1])
+			}
+			grace = d
+		}
+		_, err := n.GCStore(ctx, grace, false)
+		return err
 
 	default:
 		return fmt.Errorf("unknown ctl command %q", fields[0])

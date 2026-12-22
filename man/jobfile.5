@@ -1,0 +1,84 @@
+.Dd December 22, 2026
+.Dt JOBFILE 5
+.Os
+.Sh NAME
+.Nm jobfile
+.Nd flat key=value workload specification grammar for dragon
+.Sh DESCRIPTION
+A
+.Nm
+is a UTF-8 line-oriented
+.Ql key = value
+file with
+.Ql #
+comments, zero indentation sensitivity, and zero templating DSL.
+Repeated keys accumulate ordered lists for mounts, devices, environment
+variables, service bindings, and secrets.
+.Sh KEYS
+.Bl -tag -width "numa_mems"
+.It Ic name
+Logical job identifier matching
+.Pa /jobs/<name> .
+.It Ic os , arch
+Target platform constraints (for example
+.Ql linux ,
+.Ql openbsd ,
+.Ql amd64 ,
+.Ql arm64 ) .
+.It Ic replicas
+Desired replica count (default
+.Ql 1 ) .
+.It Ic spread
+Placement rule:
+.Ql host ,
+.Ql any ,
+or
+.Ql pin:<node> .
+.It Ic root
+Content-addressed
+.Pa /store/<sha256>
+artifact reference or absolute host root path.
+.It Ic exec
+Argv command string executed directly via
+.Xr execve 2
+without an intermediate shell.
+.It Ic workdir , uid , gid , env
+Working directory, numeric privilege-drop credentials, and
+.Ql KEY=VALUE
+environment entries.
+.It Ic mem_max , cpu_max , pids_max , nofile
+Memory ceiling (for example
+.Ql 512M
+or
+.Ql 64G ) ,
+CPU percentage quota, process limit, and open file descriptor limit.
+.It Ic cpuset , numa_mems , memlock , dev
+Bare-metal HPC, NUMA, RDMA, and GPU isolation directives controlling
+.Ql cpuset.cpus ,
+.Ql cpuset.mems ,
+.Ql RLIMIT_MEMLOCK ,
+and explicit character device pass-through.
+.It Ic bind_ro , bind_rw , host_net
+Explicit
+.Ql /host/path:/sandbox/path
+mounts and host network namespace opt-in.
+.It Ic publish , consume
+Protocol-blind L4 service plumbing formatted as
+.Ql <service>:unix:</sandbox/sock>
+or
+.Ql <service>:tcp:<host:port> .
+.It Ic secret
+Factotum secret delivery formatted as
+.Ql <file>:<key> -> fd:<N>
+or
+.Ql <file>:<key> -> mem:</sandbox/path> .
+.It Ic ready , restart , backoff
+Synchronous readiness gate
+.Pq Ql unix:<path> <timeout> , Ql tcp:<host:port> <timeout> , Ql delay:<dur> ,
+restart policy
+.Pq Ql always , Ql on-failure , Ql never ,
+and restart backoff duration.
+.El
+.Sh SEE ALSO
+.Xr dragonfs 4 ,
+.Xr dragon 8
