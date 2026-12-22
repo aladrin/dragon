@@ -3,15 +3,83 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aladrin/dragon"
+	"github.com/aladrin/dragon/internal/cpu"
+	"github.com/aladrin/dragon/internal/sandbox"
+	"github.com/aladrin/dragon/internal/shim"
 )
+
+const testCLIWorkerArg = "__dragon_cli_worker__"
+
+func TestMain(m *testing.M) {
+	if sandbox.MaybeRunInit() {
+		os.Exit(0)
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "shim" {
+		os.Exit(runShim(context.Background(), os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) >= 2 && os.Args[1] == testCLIWorkerArg {
+		os.Exit(runCLITestWorker())
+	}
+	os.Exit(m.Run())
+}
+
+func runCLITestWorker() int {
+	fd3 := os.NewFile(3, "secret-fd3")
+	secBytes, err := io.ReadAll(fd3)
+	_ = fd3.Close()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read fd3: %v\n", err)
+		return 1
+	}
+
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGUSR1, syscall.SIGTERM)
+
+	sockRel := filepath.Join("svc", "listen", "cli.sock")
+	_ = os.Remove(sockRel)
+	ln, err := net.Listen("unix", sockRel)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", sockRel, err)
+		return 1
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	fmt.Printf("CLI_BOOT pid=%d secret=%s\n", os.Getpid(), string(secBytes))
+	for sig := range sigCh {
+		switch sig {
+		case syscall.SIGUSR1:
+			fmt.Println("CLI_USR1")
+		case syscall.SIGTERM:
+			fmt.Println("CLI_TERM")
+			return 0
+		}
+	}
+	return 0
+}
 
 func TestCLIDispatch(t *testing.T) {
 	var out, errOut bytes.Buffer
@@ -39,6 +107,18 @@ func TestCLIDispatch(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "not yet implemented") {
 		t.Fatalf("stub stderr = %q, want not yet implemented", errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"shim"}, &out, &errOut); code != 2 {
+		t.Fatalf("shim missing-arg exit = %d, want 2", code)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"shim", "1"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "empty bootstrap config") {
+		t.Fatalf("shim empty-stdin = (%d, %q), want exit 1 with empty bootstrap config", code, errOut.String())
 	}
 
 	out.Reset()
@@ -106,6 +186,28 @@ func (b *syncBuffer) waitContains(t *testing.T, substr string, timeout time.Dura
 func TestEndToEndCLIOverMTLS(t *testing.T) {
 	pkiDir := t.TempDir()
 
+	// Short runtime base path keeps UNIX domain control socket paths under 100 bytes.
+	rtBase, err := os.MkdirTemp("", "drg-c-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtBase) })
+
+	procDir := filepath.Join(rtBase, "p")
+	runDir := filepath.Join(rtBase, "r")
+	storeDir := filepath.Join(rtBase, "st")
+	srcRoot := filepath.Join(rtBase, "root")
+	if err := os.MkdirAll(filepath.Join(srcRoot, "bin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll srcRoot: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable: %v", err)
+	}
+	if err := os.Symlink(exe, filepath.Join(srcRoot, "bin", "worker")); err != nil {
+		t.Fatalf("Symlink worker: %v", err)
+	}
+
 	// 1. Provision Ed25519 Root CA, cpu01 node cert, and op01 operator cert via `dragon ca`.
 	for _, argv := range [][]string{
 		{"ca", "init", "-dir", pkiDir, "-cn", "dragon-e2e-ca"},
@@ -124,7 +226,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	opCert := filepath.Join(pkiDir, "op01.crt")
 	opKey := filepath.Join(pkiDir, "op01.key")
 
-	// 2. Write a cpu.conf file and launch `dragon cpu` on an ephemeral loopback port.
+	// 2. Write cpu.conf and provide a helper to launch/stop `dragon cpu`.
 	confPath := filepath.Join(pkiDir, "cpu.conf")
 	confBody := strings.Join([]string{
 		"# dragon cpu test config",
@@ -133,54 +235,77 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		"ca = " + caCert,
 		"cert = " + nodeCert,
 		"key = " + nodeKey,
+		"proc_dir = " + procDir,
+		"run_dir = " + runDir,
+		"store_dir = " + storeDir,
+		"sandbox_mode = host",
 		"",
 	}, "\n")
 	if err := os.WriteFile(confPath, []byte(confBody), 0o600); err != nil {
 		t.Fatalf("write cpu.conf: %v", err)
 	}
 
-	cpuCtx, cpuCancel := context.WithCancel(context.Background())
-	cpuOut := newSyncBuffer()
-	cpuErr := newSyncBuffer()
-	cpuDone := make(chan int, 1)
-	go func() {
-		cpuDone <- runContext(cpuCtx, []string{"cpu", "-config", confPath}, nil, cpuOut, cpuErr)
-	}()
-	defer func() {
-		cpuCancel()
-		select {
-		case code := <-cpuDone:
-			if code != 0 {
-				t.Fatalf("dragon cpu exit = %d, stderr = %s", code, cpuErr.String())
+	startCPU := func() (addr, readyLine string, stopFn func()) {
+		t.Helper()
+		cpuCtx, cpuCancel := context.WithCancel(context.Background())
+		cpuOut := newSyncBuffer()
+		cpuErr := newSyncBuffer()
+		cpuDone := make(chan int, 1)
+		go func() {
+			cpuDone <- runContext(cpuCtx, []string{"cpu", "-config", confPath}, nil, cpuOut, cpuErr)
+		}()
+		stop := func() {
+			cpuCancel()
+			select {
+			case code := <-cpuDone:
+				if code != 0 {
+					t.Fatalf("dragon cpu exit = %d, stderr = %s", code, cpuErr.String())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for dragon cpu shutdown")
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for dragon cpu shutdown")
+		}
+		line := cpuOut.waitContains(t, "state=ready", 3*time.Second)
+		for _, field := range strings.Fields(line) {
+			if v, ok := strings.CutPrefix(field, "addr="); ok {
+				addr = v
+				break
+			}
+		}
+		if addr == "" {
+			stop()
+			t.Fatalf("failed to extract addr= from cpu readiness banner %q", line)
+		}
+		return addr, line, stop
+	}
+
+	addr, _, stopCPU1 := startCPU()
+	cpu1Stopped := false
+	defer func() {
+		if !cpu1Stopped {
+			stopCPU1()
+		}
+		// Ensure no detached shim is leaked if an assertion fails mid-test.
+		if leftover, derr := shim.Discover(context.Background(), procDir); derr == nil {
+			for _, cli := range leftover {
+				_ = cli.Purge(context.Background())
+			}
 		}
 	}()
 
-	readyLine := cpuOut.waitContains(t, "state=ready", 3*time.Second)
-	var addr string
-	for _, field := range strings.Fields(readyLine) {
-		if v, ok := strings.CutPrefix(field, "addr="); ok {
-			addr = v
-			break
-		}
+	cliFlags := func(targetAddr string) []string {
+		return []string{"-addr", targetAddr, "-ca", caCert, "-cert", opCert, "-key", opKey}
 	}
-	if addr == "" {
-		t.Fatalf("failed to extract addr= from cpu readiness banner %q", readyLine)
-	}
-
-	cliFlags := []string{"-addr", addr, "-ca", caCert, "-cert", opCert, "-key", opKey}
-	execCLI := func(sub string, extra ...string) (int, string, string) {
+	execCLIAt := func(targetAddr, sub string, stdinText string, extra ...string) (int, string, string) {
 		var out, errOut bytes.Buffer
-		argv := append([]string{sub}, cliFlags...)
+		argv := append([]string{sub}, cliFlags(targetAddr)...)
 		argv = append(argv, extra...)
-		code := run(argv, &out, &errOut)
+		code := runContext(context.Background(), argv, strings.NewReader(stdinText), &out, &errOut)
 		return code, out.String(), errOut.String()
 	}
 
 	// 3. Verify `dragon ls` and `dragon ls -l /`.
-	code, out, errStr := execCLI("ls", "/")
+	code, out, errStr := execCLIAt(addr, "ls", "", "/")
 	if code != 0 {
 		t.Fatalf("dragon ls / failed (%d): %s", code, errStr)
 	}
@@ -188,46 +313,49 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("dragon ls / = %q", out)
 	}
 
-	code, out, errStr = execCLI("ls", "-l", "/")
+	code, out, errStr = execCLIAt(addr, "ls", "", "-l", "/")
 	if code != 0 || !strings.Contains(out, "dr-xr-xr-x") || !strings.Contains(out, "--w--w--w-") {
 		t.Fatalf("dragon ls -l / failed (%d): out=%q err=%q", code, out, errStr)
 	}
 
 	// 4. Verify `dragon stat /status /ctl`.
-	code, out, errStr = execCLI("stat", "/status", "/ctl")
+	code, out, errStr = execCLIAt(addr, "stat", "", "/status", "/ctl")
 	if code != 0 || !strings.Contains(out, "path=/status") || !strings.Contains(out, "path=/ctl") {
 		t.Fatalf("dragon stat failed (%d): out=%q err=%q", code, out, errStr)
 	}
 
-	// 5. Verify `dragon cat /status` and non-follow `dragon tail -n 2 /status`.
-	code, out, errStr = execCLI("cat", "/status")
-	if code != 0 || !strings.Contains(out, "node=cpu01\n") || !strings.Contains(out, "epoch=0\nkeeper=none\n") {
-		t.Fatalf("dragon cat /status failed (%d): out=%q err=%q", code, out, errStr)
+	// 5. Verify canonical 1-line `dragon cat /status` and `dragon tail -n 1 /status`.
+	code, out, errStr = execCLIAt(addr, "cat", "", "/status")
+	if code != 0 {
+		t.Fatalf("dragon cat /status failed (%d): %s", code, errStr)
+	}
+	nodeSt, err := cpu.ParseNodeStatus(out)
+	if err != nil || nodeSt.Node != "cpu01" || nodeSt.Epoch != 0 || nodeSt.Keeper != "none" || nodeSt.Procs != 0 {
+		t.Fatalf("ParseNodeStatus(%q) = (%+v, %v)", out, nodeSt, err)
 	}
 
-	code, out, errStr = execCLI("tail", "-n", "2", "/status")
-	if code != 0 || strings.Count(out, "\n") != 2 {
-		t.Fatalf("dragon tail -n 2 /status failed (%d): out=%q err=%q", code, out, errStr)
+	code, out, errStr = execCLIAt(addr, "tail", "", "-n", "1", "/status")
+	if code != 0 || strings.Count(out, "\n") != 1 {
+		t.Fatalf("dragon tail -n 1 /status failed (%d): out=%q err=%q", code, out, errStr)
 	}
 
 	// 6. Verify synchronous `dragon write /ctl` and stale-epoch Rerror propagation.
-	code, _, errStr = execCLI("write", "/ctl", "claim", "1", "keeper01")
+	code, _, errStr = execCLIAt(addr, "write", "", "/ctl", "claim", "1", "keeper01")
 	if code != 0 {
 		t.Fatalf("dragon write claim 1 failed (%d): %s", code, errStr)
 	}
 
-	code, _, errStr = execCLI("write", "/ctl", "claim", "1", "keeper01")
+	code, _, errStr = execCLIAt(addr, "write", "", "/ctl", "claim", "1", "keeper01")
 	if code == 0 || !strings.Contains(errStr, "stale claim epoch") {
 		t.Fatalf("expected stale claim to fail with Rerror, got code=%d err=%q", code, errStr)
 	}
 
-	// 7. Verify `dragon tail -f /events` replays history, tails live writes from stdin,
-	//    and exits 0 cleanly via 9P Tflush when canceled.
+	// 7. Verify `dragon tail -f /events` replays history, tails live writes, and exits 0 via 9P Tflush.
 	tailCtx, tailCancel := context.WithCancel(context.Background())
 	tailOut := newSyncBuffer()
 	tailErr := newSyncBuffer()
 	tailDone := make(chan int, 1)
-	tailArgv := append([]string{"tail"}, cliFlags...)
+	tailArgv := append([]string{"tail"}, cliFlags(addr)...)
 	tailArgv = append(tailArgv, "-f", "-n", "10", "/events")
 	go func() {
 		tailDone <- runContext(tailCtx, tailArgv, nil, tailOut, tailErr)
@@ -236,15 +364,11 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	tailOut.waitContains(t, "event=boot node=cpu01", 3*time.Second)
 	tailOut.waitContains(t, "event=claim node=cpu01 epoch=1 keeper=keeper01 peer=op01", 3*time.Second)
 
-	// Issue a second claim via stdin (`-`) while `dragon tail -f` is blocked at live tip.
-	var wOut, wErr bytes.Buffer
-	writeArgv := append([]string{"write"}, cliFlags...)
-	writeArgv = append(writeArgv, "/ctl", "-")
-	if wCode := runContext(context.Background(), writeArgv, strings.NewReader("claim 2 keeper02\n"), &wOut, &wErr); wCode != 0 {
+	code, _, errStr = execCLIAt(addr, "write", "claim 2 keeper02\n", "/ctl", "-")
+	if code != 0 {
 		tailCancel()
-		t.Fatalf("dragon write stdin claim 2 failed (%d): %s", wCode, wErr.String())
+		t.Fatalf("dragon write stdin claim 2 failed (%d): %s", code, errStr)
 	}
-
 	tailOut.waitContains(t, "event=claim node=cpu01 epoch=2 keeper=keeper02 peer=op01", 3*time.Second)
 
 	tailCancel()
@@ -257,8 +381,106 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatal("timed out waiting for dragon tail -f Tflush shutdown")
 	}
 
-	code, out, errStr = execCLI("cat", "/status")
-	if code != 0 || !strings.Contains(out, "epoch=2\nkeeper=keeper02\n") {
-		t.Fatalf("post-claim /status = (%d, %q, %q)", code, out, errStr)
+	// 8. Allocate /proc/1 via /proc/clone, load jobfile(5) spec, stage RAM secret, and start workload.
+	code, out, errStr = execCLIAt(addr, "cat", "", "/proc/clone")
+	if code != 0 || strings.TrimSpace(out) != "1" {
+		t.Fatalf("dragon cat /proc/clone = (%d, %q, %q), want id 1", code, out, errStr)
+	}
+
+	specBody := strings.Join([]string{
+		"name = cliapp",
+		"root = " + srcRoot,
+		`exec = "/bin/worker ` + testCLIWorkerArg + `"`,
+		"mem_max = 64M",
+		"secret = secrets/cli.sops.yaml:token -> fd:3",
+		"ready = unix:/svc/listen/cli.sock 3s",
+		"",
+	}, "\n")
+	if code, _, errStr = execCLIAt(addr, "write", specBody, "/proc/1/spec", "-"); code != 0 {
+		t.Fatalf("write /proc/1/spec failed (%d): %s", code, errStr)
+	}
+
+	secB64 := base64.StdEncoding.EncodeToString([]byte("mtls-ram-secret"))
+	if code, _, errStr = execCLIAt(addr, "write", "", "/proc/1/ctl", "secret", "fd:3", secB64); code != 0 {
+		t.Fatalf("stage /proc/1/ctl secret failed (%d): %s", code, errStr)
+	}
+	if code, _, errStr = execCLIAt(addr, "write", "", "/proc/1/ctl", "start"); code != 0 {
+		t.Fatalf("start /proc/1/ctl failed (%d): %s", code, errStr)
+	}
+
+	code, out, errStr = execCLIAt(addr, "cat", "", "/proc/1/status")
+	if code != 0 {
+		t.Fatalf("cat /proc/1/status failed (%d): %s", code, errStr)
+	}
+	procSt, err := shim.ParseStatusLine(out)
+	if err != nil || procSt.State != shim.StateRunning || procSt.PID <= 0 {
+		t.Fatalf("running /proc/1/status = (%+v, %v)", procSt, err)
+	}
+	origPID := procSt.PID
+
+	// 9. Hitless `dragon cpu` restart: stop CPU daemon #1, verify workload PID stays alive,
+	//    start CPU daemon #2, and confirm /proc/1 is re-adopted with identical PID.
+	stopCPU1()
+	cpu1Stopped = true
+
+	if err := syscall.Kill(origPID, 0); err != nil {
+		t.Fatalf("workload PID %d died during dragon cpu restart: %v", origPID, err)
+	}
+
+	addr2, ready2, stopCPU2 := startCPU()
+	defer stopCPU2()
+	if !strings.Contains(ready2, "adopted=1") {
+		t.Fatalf("second dragon cpu banner missing adopted=1: %q", ready2)
+	}
+
+	code, out, errStr = execCLIAt(addr2, "cat", "", "/proc/1/status")
+	if code != 0 {
+		t.Fatalf("re-adopted cat /proc/1/status failed (%d): %s", code, errStr)
+	}
+	adoptedSt, err := shim.ParseStatusLine(out)
+	if err != nil || adoptedSt.PID != origPID || adoptedSt.State != shim.StateRunning {
+		t.Fatalf("re-adopted status = (%+v, %v), want PID=%d running", adoptedSt, err, origPID)
+	}
+
+	// Signal USR1, stop gracefully, verify /proc/1/wait and /proc/1/stdout, then purge.
+	if code, _, errStr = execCLIAt(addr2, "write", "", "/proc/1/ctl", "signal", "USR1"); code != 0 {
+		t.Fatalf("signal USR1 failed (%d): %s", code, errStr)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if code, _, errStr = execCLIAt(addr2, "write", "", "/proc/1/ctl", "stop"); code != 0 {
+		t.Fatalf("stop /proc/1/ctl failed (%d): %s", code, errStr)
+	}
+
+	code, out, errStr = execCLIAt(addr2, "cat", "", "/proc/1/wait")
+	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "1 0 ") {
+		t.Fatalf("cat /proc/1/wait = (%d, %q, %q), want '1 0 ...'", code, out, errStr)
+	}
+
+	code, out, errStr = execCLIAt(addr2, "cat", "", "/proc/1/stdout")
+	if code != 0 {
+		t.Fatalf("cat /proc/1/stdout failed (%d): %s", code, errStr)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("CLI_BOOT pid=%d secret=mtls-ram-secret\n", origPID),
+		"CLI_USR1\n",
+		"CLI_TERM\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("/proc/1/stdout missing %q:\n%s", want, out)
+		}
+	}
+
+	if code, _, errStr = execCLIAt(addr2, "write", "", "/proc/1/ctl", "purge"); code != 0 {
+		t.Fatalf("purge /proc/1/ctl failed (%d): %s", code, errStr)
+	}
+
+	code, out, errStr = execCLIAt(addr2, "cat", "", "/status")
+	if code != 0 {
+		t.Fatalf("post-purge /status failed (%d): %s", code, errStr)
+	}
+	finalNodeSt, err := cpu.ParseNodeStatus(out)
+	if err != nil || finalNodeSt.Procs != 0 {
+		t.Fatalf("post-purge ParseNodeStatus(%q) = (%+v, %v), want Procs=0", out, finalNodeSt, err)
 	}
 }

@@ -9,133 +9,20 @@ import (
 	"io"
 	"net"
 	"os"
-	"runtime"
-	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/aladrin/dragon"
+	"github.com/aladrin/dragon/internal/cpu"
 	"github.com/aladrin/dragon/internal/p9"
+	"github.com/aladrin/dragon/internal/sandbox"
+	"github.com/aladrin/dragon/internal/shim"
 	"github.com/aladrin/dragon/internal/transport"
-	"github.com/aladrin/dragon/internal/vfs"
 )
 
 const (
 	defaultPKINodeCert = "/etc/dragon/pki/node.crt"
 	defaultPKINodeKey  = "/etc/dragon/pki/node.key"
 )
-
-type cpuNodeState struct {
-	nodeID    string
-	startedAt time.Time
-	events    *vfs.Ring
-
-	mu     sync.Mutex
-	epoch  uint64
-	keeper string
-}
-
-func newCPUNodeState(nodeID string) *cpuNodeState {
-	now := time.Now().UTC()
-	ev := vfs.NewRing(vfs.DefaultRingSize)
-	_ = ev.WriteLine(fmt.Sprintf(
-		"ts=%d event=boot node=%s arch=%s/%s",
-		now.Unix(),
-		nodeID,
-		runtime.GOOS,
-		runtime.GOARCH,
-	))
-	return &cpuNodeState{
-		nodeID:    nodeID,
-		startedAt: now,
-		events:    ev,
-		keeper:    "none",
-	}
-}
-
-func (s *cpuNodeState) tree() *vfs.Tree {
-	status := vfs.NewSnapshotString("status", func(_ context.Context) (string, error) {
-		s.mu.Lock()
-		epoch := s.epoch
-		keeper := s.keeper
-		s.mu.Unlock()
-
-		uptime := int64(time.Since(s.startedAt).Seconds())
-		if uptime < 0 {
-			uptime = 0
-		}
-		return fmt.Sprintf(
-			"node=%s\nstate=ready\narch=%s/%s\ncpus=%d\nepoch=%d\nkeeper=%s\nuptime_s=%d\nversion=%s\n",
-			s.nodeID,
-			runtime.GOOS,
-			runtime.GOARCH,
-			runtime.NumCPU(),
-			epoch,
-			keeper,
-			uptime,
-			dragon.Version(),
-		), nil
-	})
-
-	ctl := vfs.NewLineCtlFile("ctl", func(ctx context.Context, line string) error {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			return errors.New("empty control command")
-		}
-		switch fields[0] {
-		case "claim":
-			if len(fields) != 3 {
-				return errors.New("usage: claim <epoch> <keeper-id>")
-			}
-			nextEpoch, err := strconv.ParseUint(fields[1], 10, 64)
-			if err != nil || nextEpoch == 0 {
-				return fmt.Errorf("invalid claim epoch %q", fields[1])
-			}
-			keeperID := fields[2]
-			if err := transport.ValidateIdentity(keeperID); err != nil {
-				return fmt.Errorf("invalid keeper identity %q: %w", keeperID, err)
-			}
-
-			s.mu.Lock()
-			if nextEpoch <= s.epoch {
-				cur := s.epoch
-				s.mu.Unlock()
-				return fmt.Errorf("stale claim epoch %d <= current %d", nextEpoch, cur)
-			}
-			s.epoch = nextEpoch
-			s.keeper = keeperID
-			s.mu.Unlock()
-
-			peerID := "unknown"
-			if peer, ok := transport.PeerFromContext(ctx); ok {
-				peerID = peer.Identity
-			}
-			_ = s.events.WriteLine(fmt.Sprintf(
-				"ts=%d event=claim node=%s epoch=%d keeper=%s peer=%s",
-				time.Now().UTC().Unix(),
-				s.nodeID,
-				nextEpoch,
-				keeperID,
-				peerID,
-			))
-			return nil
-
-		default:
-			return fmt.Errorf("unknown ctl command %q", fields[0])
-		}
-	})
-
-	root := vfs.NewDir("/",
-		status,
-		ctl,
-		vfs.NewStreamFile("events", s.events, vfs.StreamReplay),
-		vfs.NewDir("proc"),
-		vfs.NewDir("svc"),
-		vfs.NewDir("store"),
-	)
-	return vfs.NewTree(root)
-}
 
 func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dragon cpu", flag.ContinueOnError)
@@ -147,6 +34,12 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	caFlag := fs.String("ca", envOr("DRAGON_CA", defaultPKICACert), "Root CA certificate PEM path ($DRAGON_CA)")
 	certFlag := fs.String("cert", envOr("DRAGON_NODE_CERT", defaultPKINodeCert), "Node server certificate PEM path ($DRAGON_NODE_CERT)")
 	keyFlag := fs.String("key", envOr("DRAGON_NODE_KEY", defaultPKINodeKey), "Node server private key PEM path ($DRAGON_NODE_KEY)")
+	procDirFlag := fs.String("proc-dir", envOr("DRAGON_PROC_DIR", shim.DefaultProcDir), "Shim UNIX control socket directory ($DRAGON_PROC_DIR)")
+	runDirFlag := fs.String("run-dir", envOr("DRAGON_RUN_DIR", sandbox.DefaultRunDir), "Per-process sandbox runtime directory ($DRAGON_RUN_DIR)")
+	storeDirFlag := fs.String("store-dir", envOr("DRAGON_STORE_DIR", sandbox.DefaultStoreDir), "Content-addressed /store directory ($DRAGON_STORE_DIR)")
+	cgroupFlag := fs.String("cgroup-root", envOr("DRAGON_CGROUP_ROOT", sandbox.DefaultCgroupRoot), "Linux cgroupsv2 hierarchy root ($DRAGON_CGROUP_ROOT)")
+	stagerFlag := fs.String("stager", envOr("DRAGON_STAGER", "ffs2"), "Root stager backend ($DRAGON_STAGER)")
+	modeFlag := fs.String("sandbox-mode", envOr("DRAGON_SANDBOX_MODE", string(sandbox.ModeStrict)), "Sandbox isolation mode: strict or host ($DRAGON_SANDBOX_MODE)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -170,18 +63,29 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "dragon cpu: load config %s: %v\n", *cfgPath, err)
 			return 1
 		}
-		applyConf := func(flagName string, dst *string) {
-			if !explicit[flagName] {
-				if v, ok := kv[flagName]; ok && v != "" {
-					*dst = v
-				}
+		applyConf := func(flagName, confKey string, dst *string) {
+			if explicit[flagName] {
+				return
+			}
+			if v, ok := kv[confKey]; ok && v != "" {
+				*dst = v
+				return
+			}
+			if v, ok := kv[flagName]; ok && v != "" {
+				*dst = v
 			}
 		}
-		applyConf("listen", listenFlag)
-		applyConf("node", nodeFlag)
-		applyConf("ca", caFlag)
-		applyConf("cert", certFlag)
-		applyConf("key", keyFlag)
+		applyConf("listen", "listen", listenFlag)
+		applyConf("node", "node", nodeFlag)
+		applyConf("ca", "ca", caFlag)
+		applyConf("cert", "cert", certFlag)
+		applyConf("key", "key", keyFlag)
+		applyConf("proc-dir", "proc_dir", procDirFlag)
+		applyConf("run-dir", "run_dir", runDirFlag)
+		applyConf("store-dir", "store_dir", storeDirFlag)
+		applyConf("cgroup-root", "cgroup_root", cgroupFlag)
+		applyConf("stager", "stager", stagerFlag)
+		applyConf("sandbox-mode", "sandbox_mode", modeFlag)
 	}
 
 	srvTLS, err := transport.LoadServerTLS(transport.TLSFiles{
@@ -199,8 +103,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		nodeID = srvTLS.Certificates[0].Leaf.Subject.CommonName
 	}
 	if nodeID == "" {
-		host, herr := os.Hostname()
-		if herr == nil {
+		if host, herr := os.Hostname(); herr == nil {
 			nodeID = host
 		}
 	}
@@ -209,10 +112,28 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	state := newCPUNodeState(nodeID)
-	defer func() { _ = state.events.Close() }()
+	node, err := cpu.NewNode(cpu.Config{
+		NodeID:      nodeID,
+		ProcDir:     *procDirFlag,
+		RunDir:      *runDirFlag,
+		StoreDir:    *storeDirFlag,
+		CgroupRoot:  *cgroupFlag,
+		Stager:      *stagerFlag,
+		SandboxMode: sandbox.Mode(strings.TrimSpace(*modeFlag)),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
+		return 1
+	}
+	defer func() { _ = node.Close() }()
 
-	p9Srv := p9.NewServer(state.tree(), p9.ServerConfig{})
+	adopted, err := node.Adopt(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "dragon cpu: adopt shims: %v\n", err)
+		return 1
+	}
+
+	p9Srv := p9.NewServer(node.Tree(), p9.ServerConfig{})
 	muxSrv, err := transport.NewServer(transport.ServerConfig{
 		TLS: srvTLS,
 		P9:  p9Srv,
@@ -229,9 +150,10 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintf(stdout, "node=%s addr=%s state=ready version=%s\n",
+	fmt.Fprintf(stdout, "node=%s addr=%s adopted=%d state=ready version=%s\n",
 		nodeID,
 		ln.Addr().String(),
+		adopted,
 		dragon.Version(),
 	)
 

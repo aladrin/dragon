@@ -166,6 +166,18 @@ func (r *Ring) Snapshot() []byte {
 	return out
 }
 
+// ReadFrom copies available bytes starting at cursor into dst without blocking.
+// If cursor lags behind Oldest(), it advances to Oldest(). When zero bytes are
+// available, ReadFrom returns the current wakeup channel and closed state.
+func (r *Ring) ReadFrom(cursor int64, dst []byte) (n int, next int64, notify <-chan struct{}, closed bool) {
+	r.mu.Lock()
+	n, next = r.copyFromLocked(cursor, dst)
+	notify = r.notify
+	closed = r.closed
+	r.mu.Unlock()
+	return n, next, notify, closed
+}
+
 // Close marks the stream as finished and wakes all blocked readers so they
 // drain any remaining bytes and observe io.EOF.
 func (r *Ring) Close() error {

@@ -10,9 +10,13 @@ import (
 	"syscall"
 
 	"github.com/aladrin/dragon"
+	"github.com/aladrin/dragon/internal/sandbox"
 )
 
 func main() {
+	if sandbox.MaybeRunInit() {
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := runContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
@@ -40,6 +44,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runCA(args[1:], stdout, stderr)
 	case "cpu":
 		return runCPU(ctx, args[1:], stdout, stderr)
+	case "shim":
+		return runShim(ctx, args[1:], stdin, stdout, stderr)
 	case "ls":
 		return runLs(ctx, args[1:], stdout, stderr)
 	case "cat":
@@ -50,7 +56,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runTail(ctx, args[1:], stdout, stderr)
 	case "stat":
 		return runStat(ctx, args[1:], stdout, stderr)
-	case "keeper", "shim", "mount", "store":
+	case "keeper", "mount", "store":
 		fmt.Fprintf(stderr, "dragon %s: not yet implemented\n", args[0])
 		return 1
 	default:
