@@ -297,9 +297,27 @@ func runTail(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if !*followFlag {
 		var buf bytes.Buffer
 		var offset int64
+		// Live synthetic streams (/events, running /proc/<id>/stdout) report
+		// Length == 0 and block after replaying buffered ring lines unless flushed.
+		isStream := st.Length == 0
 		for {
-			chunk, rerr := fid.ReadChunk(ctx, offset, fid.IOUnit())
+			readCtx := ctx
+			var cancel context.CancelFunc
+			if isStream {
+				idle := 250 * time.Millisecond
+				if buf.Len() > 0 {
+					idle = 60 * time.Millisecond
+				}
+				readCtx, cancel = context.WithTimeout(ctx, idle)
+			}
+			chunk, rerr := fid.ReadChunk(readCtx, offset, fid.IOUnit())
+			if cancel != nil {
+				cancel()
+			}
 			if rerr != nil {
+				if isStream && errors.Is(rerr, context.DeadlineExceeded) && ctx.Err() == nil {
+					break
+				}
 				fmt.Fprintf(stderr, "dragon tail %s: %v\n", targetPath, rerr)
 				return 1
 			}

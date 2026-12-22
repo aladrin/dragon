@@ -44,6 +44,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runCA(args[1:], stdout, stderr)
 	case "cpu":
 		return runCPU(ctx, args[1:], stdout, stderr)
+	case "keeper":
+		return runKeeper(ctx, args[1:], stdout, stderr)
 	case "shim":
 		return runShim(ctx, args[1:], stdin, stdout, stderr)
 	case "store":
@@ -58,7 +60,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runTail(ctx, args[1:], stdout, stderr)
 	case "stat":
 		return runStat(ctx, args[1:], stdout, stderr)
-	case "keeper", "mount":
+	case "mount":
 		fmt.Fprintf(stderr, "dragon %s: not yet implemented\n", args[0])
 		return 1
 	default:

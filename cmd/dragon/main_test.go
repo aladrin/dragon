@@ -33,12 +33,16 @@ func TestMain(m *testing.M) {
 		os.Exit(runShim(context.Background(), os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) >= 2 && os.Args[1] == testCLIWorkerArg {
-		os.Exit(runCLITestWorker())
+		os.Exit(runCLITestWorker(os.Args[2:]))
 	}
 	os.Exit(m.Run())
 }
 
-func runCLITestWorker() int {
+func runCLITestWorker(extra []string) int {
+	if len(extra) > 0 {
+		return runFleetTestWorker(extra)
+	}
+
 	fd3 := os.NewFile(3, "secret-fd3")
 	secBytes, err := io.ReadAll(fd3)
 	_ = fd3.Close()
@@ -103,7 +107,13 @@ func TestCLIDispatch(t *testing.T) {
 
 	out.Reset()
 	errOut.Reset()
-	if code := run([]string{"keeper"}, &out, &errOut); code != 1 {
+	if code := run([]string{"keeper", "-h"}, &out, &errOut); code != 0 {
+		t.Fatalf("keeper -h exit = %d, want 0", code)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"mount"}, &out, &errOut); code != 1 {
 		t.Fatalf("stub command exit = %d, want 1", code)
 	}
 	if !strings.Contains(errOut.String(), "not yet implemented") {
