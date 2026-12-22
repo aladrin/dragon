@@ -12,7 +12,7 @@
 - **OS-Native Sandboxing:** Linux namespaces + `cgroupsv2` (including `cpuset`/NUMA pinning, `RLIMIT_MEMLOCK`, and explicit `/dev` pass-through) and OpenBSD `chroot(2)` + `setrlimit(2)` isolation—with zero container runtime or OCI registry daemons.
 - **Protocol-Blind Service Plumbing (`/svc`):** Explicit L4 UNIX/TCP byte-stream sockets spliced over authenticated Ed25519 mTLS node links (`tcp/5640` single-port `DRAGON/1` preamble).
 
-See [`doc/dragon_blueprint.md`](doc/dragon_blueprint.md) for the full architecture and phased implementation specification.
+See [`doc/dragon_blueprint.md`](doc/dragon_blueprint.md) for the full architecture and phased implementation specification, and [`doc/unix_philosophy.md`](doc/unix_philosophy.md) for the Unix engineering principles governing module boundaries, text streams, and protocol design.
 
 ## Build & Verify
 
