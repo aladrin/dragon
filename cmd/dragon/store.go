@@ -157,7 +157,7 @@ func runStoreGC(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	graceFlag := fs.Duration("grace", store.DefaultGCGrace, "Minimum artifact age before pruning")
 	dryRun := fs.Bool("n", false, "Dry-run: print prunable /store/<sha256> trees without removing them")
 	quiet := fs.Bool("q", false, "Suppress output")
-	remote := fs.Bool("remote", false, "Also query a live dragon keeper/cpu over 9P2000 for active /store references")
+	remote := fs.Bool("remote", false, "Also query a live dragon keeper/node over 9P2000 for active /store references")
 
 	var cliOpts clientOpts
 	bindClientFlags(fs, &cliOpts)
@@ -297,7 +297,7 @@ func collectRemote9PStoreRefs(ctx context.Context, cli *p9.Client, keep map[stri
 		}
 	}
 
-	// Check direct CPU /proc/*/status if exported.
+	// Check direct node /proc/*/status if exported.
 	collectProcTreeRefs := func(procPrefix string) {
 		procs, err := cli.ReadDir(ctx, procPrefix)
 		if err != nil {

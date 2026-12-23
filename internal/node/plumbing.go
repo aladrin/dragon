@@ -1,4 +1,4 @@
-package cpu
+package node
 
 import (
 	"context"
@@ -24,13 +24,13 @@ func validateHostPort(addr string) error {
 
 func (n *Node) resolveSlotSandboxPath(procID, sandboxAbs string) (string, error) {
 	if sandboxAbs == "" || sandboxAbs[0] != '/' {
-		return "", fmt.Errorf("cpu: sandbox path %q must be absolute", sandboxAbs)
+		return "", fmt.Errorf("node: sandbox path %q must be absolute", sandboxAbs)
 	}
 	base := filepath.Join(filepath.Clean(n.cfg.RunDir), procID, "root")
 	rel := strings.TrimPrefix(filepath.Clean(sandboxAbs), "/")
 	joined := filepath.Join(base, rel)
 	if joined != base && !strings.HasPrefix(joined, base+string(filepath.Separator)) {
-		return "", fmt.Errorf("cpu: sandbox path %q escapes %q", sandboxAbs, base)
+		return "", fmt.Errorf("node: sandbox path %q escapes %q", sandboxAbs, base)
 	}
 	return joined, nil
 }
@@ -52,10 +52,10 @@ func (n *Node) ensureStoreRoot(ctx context.Context, slot *procSlot, spec *jobfil
 	n.mu.Unlock()
 
 	if upstreamAddr == "" {
-		return fmt.Errorf("cpu: missing /store/%s locally and no upstream store configured", hash)
+		return fmt.Errorf("node: missing /store/%s locally and no upstream store configured", hash)
 	}
 	if tlsCfg == nil {
-		return fmt.Errorf("cpu: cannot pull /store/%s from %s: nil client TLS config", hash, upstreamAddr)
+		return fmt.Errorf("node: cannot pull /store/%s from %s: nil client TLS config", hash, upstreamAddr)
 	}
 
 	slot.mu.Lock()
@@ -79,7 +79,7 @@ func (n *Node) ensureStoreRoot(ctx context.Context, slot *procSlot, spec *jobfil
 		PipelineWindow: p9.DefaultPipelineWindow,
 	})
 	if err != nil {
-		return fmt.Errorf("cpu: dial upstream store %s: %w", upstreamAddr, err)
+		return fmt.Errorf("node: dial upstream store %s: %w", upstreamAddr, err)
 	}
 	defer func() { _ = remoteCli.Close() }()
 

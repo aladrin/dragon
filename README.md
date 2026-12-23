@@ -311,6 +311,69 @@ dragon mount -backend unix /tmp/dragon.sock
 
 ---
 
+## Running Docker & OCI Images Without a Container Daemon
+
+Docker's packaging side—the **OCI Image** and **OCI Distribution** specifications—is genuinely solid engineering; it is the runtime daemon sprawl (`dockerd` + `containerd` + `runc` + CNI plugins + host `iptables` mutation) on every compute node that creates operational complexity.
+
+Underneath the tooling, an OCI image on Docker Hub or GHCR is simply a JSON manifest pointing to a config JSON (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`) and an ordered list of content-addressed `.tar.gz` or `.tar.zstd` filesystem layer blobs. That maps directly onto Dragon's `/store/<sha256>` rootfs tree and `jobfile(5)`—following the same pattern HPC centers use with Apptainer/Singularity or Enroot+Pyxis: let developers build standard `Dockerfile` images in CI, flatten the OCI image once at ingest on `keeper01`, and execute it across `dragon node` and `dragon shim` with zero Docker daemons anywhere near the cluster.
+
+### Pure Unix Composition Today (`crane` or `skopeo` + `umoci`)
+
+Tools like Google's [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) (a single pure-Go static binary that speaks directly to OCI registries over HTTPS without `dockerd` or root privileges) or `skopeo` + `umoci` flatten multi-layer OCI images into a plain rootfs directory ready for `dragon store pack`:
+
+- **`crane`:** `crane export --platform linux/amd64 <image> -` streams a flattened rootfs tarball over `stdout` while `crane config <image>` dumps the JSON `Env`, `Entrypoint`, `Cmd`, and `WorkingDir`.
+- **`skopeo` + `umoci`:** `skopeo copy docker://... oci:img:tag` followed by `umoci raw unpack --rootless --image img:tag ./rootfs` deterministically merges layers and processes OCI `.wh.` whiteout deletions into a local directory.
+
+Keeping OCI registry authentication and layer extraction in dedicated Unix filters keeps `dragon keeper`, `dragon node`, and `dragon shim` completely oblivious to registry auth quirks while letting a short shell pipeline ingest Linux OCI images immediately:
+
+```sh
+#!/bin/sh
+# Flatten an OCI image with crane, seal it into keeper01's /store/<sha256>, and deploy
+set -eu
+
+IMAGE="${1:-alpine:3.21}"
+PLATFORM="${2:-linux/amd64}"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "${STAGE}"' EXIT
+
+# 1. Inspect OCI config metadata (Entrypoint, Cmd, Env, WorkingDir)
+crane config --platform "${PLATFORM}" "${IMAGE}" | jq '.config | {Entrypoint, Cmd, Env, WorkingDir}'
+
+# 2. Stream flattened OCI rootfs into staging (skipping root-only chown and /dev nodes)
+crane export --platform "${PLATFORM}" "${IMAGE}" - \
+  | tar -C "${STAGE}" --no-same-owner --exclude='dev/*' -xf -
+
+# 3. Seal into Dragon's content-addressed /store/<sha256>
+STORE_REF="$(dragon store pack -store-dir /var/dragon/store "${STAGE}")"
+printf 'Packed %s (%s) -> %s\n' "${IMAGE}" "${PLATFORM}" "${STORE_REF}"
+
+# 4. Run or register a jobfile(5) against the unpacked OCI rootfs
+dragon write /ctl "create oci-demo"
+cat <<EOF | dragon write /jobs/oci-demo/spec -
+name    = oci-demo
+root    = ${STORE_REF}
+os      = linux
+arch    = amd64
+exec    = "/bin/sh -c 'uname -sr && cat /etc/os-release'"
+workdir = /
+env     = PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+spread  = node
+restart = never
+EOF
+dragon write /jobs/oci-demo/ctl apply
+dragon cat /jobs/oci-demo/0/stdout
+```
+
+### Future Roadmap: Native Pure-Go OCI Filter (`dragon-oci` / `dragon store pull`)
+
+For zero-dependency OCI ingestion without external tools, the OCI Distribution v2 client protocol is compact enough (~300–400 lines) to implement as a companion static Unix filter (`dragon-oci`) or `dragon store pull` subcommand using 100% Go standard library packages (`net/http`, `encoding/json`, `compress/gzip`, `archive/tar`, `crypto/sha256`) under `CGO_ENABLED=0`:
+
+1. Perform `/v2/` Bearer token or Basic authentication and resolve the target `--platform` (`linux/amd64`, `linux/arm64`) manifest.
+2. Stream ordered layer blobs (`GET /v2/<repo>/blobs/<digest>`), apply OCI `.wh.<filename>` and `.wh..wh..opq` whiteouts into a staging tree, and pack directly into `/store/<sha256>` (piping newer `zstd`-compressed layers through `zstd -d` or a pure-Go decoder).
+3. Parse the OCI config JSON (`Entrypoint` + `Cmd`, `Env`, `WorkingDir`) and emit a ready-to-edit `jobfile(5)` stub on `stdout` pre-populated with `root = /store/<sha256>`.
+
+---
+
 ## Multi-OS & L2 Chaos Verification (`testbed/`)
 
 Dragon ships a 4-VM acceptance and L2 chaos engineering harness driven by [`gorgon`](https://github.com/aladrin/gorgon) across Debian 12 `amd64` (`keeper01`, `kvm`), Rocky Linux 9 `amd64` (`node0001`, `kvm`, `SELinux Enforcing`, `cgroupsv2`, `cpus=1`), OpenBSD 8.0 `amd64` (`node0002`, `kvm`, `cpus=1`), and Debian 12 `arm64` UEFI (`node0003`, cross-architecture `tcg` emulation, `cpus=2`) over an isolated `9000`-MTU userland L2 switch:

@@ -24,7 +24,7 @@ const (
 	DefaultJobsDir = "/etc/dragon/jobs"
 	// DefaultReconcileInterval is the background drift-check cadence.
 	DefaultReconcileInterval = 5 * time.Second
-	// DefaultNodeDialTimeout bounds mTLS 9P2000 dials from keeper to CPU servers.
+	// DefaultNodeDialTimeout bounds mTLS 9P2000 dials from keeper to compute nodes.
 	DefaultNodeDialTimeout = 3 * time.Second
 )
 
@@ -44,7 +44,7 @@ type Config struct {
 	DialTimeout       time.Duration
 }
 
-// Keeper mounts configured CPU servers into /nodes/<host>/..., serves the
+// Keeper mounts configured compute nodes into /nodes/<host>/..., serves the
 // authoritative /store/<sha256> tree, unseals factotum secrets in memory,
 // converges /svc routing tables, and reconciles /jobs/<name>/ specifications.
 type Keeper struct {
@@ -176,7 +176,7 @@ func (k *Keeper) Tree() *vfs.Tree { return k.tree }
 // Store returns the authoritative content-addressed Store backing /store.
 func (k *Keeper) Store() *store.Store { return k.store }
 
-// SetAdvertiseAddr sets the keeper's host:port pushed as `store <addr>` to CPU servers.
+// SetAdvertiseAddr sets the keeper's host:port pushed as `store <addr>` to compute nodes.
 func (k *Keeper) SetAdvertiseAddr(addr string) error {
 	addr = strings.TrimSpace(addr)
 	if addr != "" {
@@ -198,7 +198,7 @@ func (k *Keeper) AdvertiseAddr() string {
 	return adv
 }
 
-// Start connects to configured CPU nodes, claims the next monotonic cluster
+// Start connects to configured compute nodes, claims the next monotonic cluster
 // epoch, converges initial routes/drift, and launches the background drift loop.
 func (k *Keeper) Start(ctx context.Context) error {
 	if err := k.Reconcile(ctx); err != nil {
@@ -357,7 +357,7 @@ func (k *Keeper) Status(ctx context.Context) KeeperStatus {
 }
 
 // Close stops background reconciliation, zeroes retained factotum age keys, and
-// closes 9P client sessions to CPU servers while leaving remote workloads running.
+// closes 9P client sessions to compute nodes while leaving remote workloads running.
 func (k *Keeper) Close() error {
 	k.closeOnce.Do(func() {
 		k.bgCancel()
@@ -406,7 +406,7 @@ func (k *Keeper) handleRootCtl(ctx context.Context, line string) error {
 			return fmt.Errorf("unknown node %q", fields[1])
 		}
 		mn.setDrained(true)
-		k.emitEvent("node_drain", "cpu="+mn.target.Name)
+		k.emitEvent("node_drain", "node="+mn.target.Name)
 		return k.Reconcile(ctx)
 
 	case "undrain":
@@ -418,7 +418,7 @@ func (k *Keeper) handleRootCtl(ctx context.Context, line string) error {
 			return fmt.Errorf("unknown node %q", fields[1])
 		}
 		mn.setDrained(false)
-		k.emitEvent("node_undrain", "cpu="+mn.target.Name)
+		k.emitEvent("node_undrain", "node="+mn.target.Name)
 		return nil
 
 	case "create":

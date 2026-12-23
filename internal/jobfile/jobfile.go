@@ -27,6 +27,8 @@ const (
 type SpreadMode string
 
 const (
+	SpreadNode SpreadMode = "node"
+	// SpreadHost is retained as a backward-compatible input alias for SpreadNode.
 	SpreadHost SpreadMode = "host"
 	SpreadAny  SpreadMode = "any"
 	SpreadPin  SpreadMode = "pin"
@@ -42,8 +44,8 @@ func (s SpreadSpec) String() string {
 	if s.Mode == SpreadPin {
 		return "pin:" + s.Node
 	}
-	if s.Mode == "" {
-		return string(SpreadHost)
+	if s.Mode == "" || s.Mode == SpreadHost {
+		return string(SpreadNode)
 	}
 	return string(s.Mode)
 }
@@ -200,7 +202,7 @@ func DefaultSpec() Spec {
 	return Spec{
 		Workdir:  "/",
 		Replicas: 1,
-		Spread:   SpreadSpec{Mode: SpreadHost},
+		Spread:   SpreadSpec{Mode: SpreadNode},
 		Restart:  RestartOnFailure,
 		Backoff:  2 * time.Second,
 	}
@@ -264,7 +266,7 @@ func (s *Spec) Validate() error {
 		return fmt.Errorf("jobfile: replicas %d out of range [0, 10000]", s.Replicas)
 	}
 	switch s.Spread.Mode {
-	case "", SpreadHost, SpreadAny:
+	case "", SpreadNode, SpreadHost, SpreadAny:
 		if s.Spread.Node != "" {
 			return fmt.Errorf("jobfile: spread mode %q cannot specify node %q", s.Spread.Mode, s.Spread.Node)
 		}
@@ -436,7 +438,7 @@ func (s *Spec) Format() string {
 		writeKV("pids_max", strconv.FormatUint(uint64(s.PidsMax), 10))
 	}
 	if s.NoFile > 0 {
-		writeKV("nofile", strconv.FormatUint(s.NoFile, 10))
+		writeKV("nofile", strconv.FormatUint(uint64(s.NoFile), 10))
 	}
 	restart := s.Restart
 	if restart == "" {

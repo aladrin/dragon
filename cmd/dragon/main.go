@@ -42,8 +42,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 0
 	case "ca":
 		return runCA(args[1:], stdout, stderr)
-	case "cpu":
-		return runCPU(ctx, args[1:], stdout, stderr)
+	case "node":
+		return runNode(ctx, args[1:], stdout, stderr)
 	case "keeper":
 		return runKeeper(ctx, args[1:], stdout, stderr)
 	case "shim":
@@ -74,7 +74,7 @@ func printUsage(w io.Writer) {
   dragon <command> [arguments]
 
 Daemon & Internal Roles:
-  dragon cpu    [-config /etc/dragon/cpu.conf]      Stateless CPU server daemon
+  dragon node   [-config /etc/dragon/node.conf]     Stateless compute node daemon
   dragon keeper [-config /etc/dragon/keeper.conf]   Fleet namespace & reconciler daemon
   dragon shim   <proc-id>                           Internal detached per-job supervisor
 

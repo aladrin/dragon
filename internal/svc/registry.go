@@ -105,7 +105,7 @@ type consumerGroup struct {
 }
 
 // Registry tracks locally published /svc endpoints, remote node routes, and
-// per-workload consumer socket listeners on a single dragon cpu server.
+// per-workload consumer socket listeners on a single dragon compute node.
 type Registry struct {
 	dialTimeout time.Duration
 	onEvent     func(event, detail string)

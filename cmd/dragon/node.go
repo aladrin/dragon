@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/aladrin/dragon"
-	"github.com/aladrin/dragon/internal/cpu"
+	"github.com/aladrin/dragon/internal/node"
 	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
@@ -24,8 +24,8 @@ const (
 	defaultPKINodeKey  = "/etc/dragon/pki/node.key"
 )
 
-func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("dragon cpu", flag.ContinueOnError)
+func runNode(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dragon node", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	cfgPath := fs.String("config", "", "Optional key=value configuration file path")
@@ -49,7 +49,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintf(stderr, "dragon cpu: unexpected positional arguments: %v\n", fs.Args())
+		fmt.Fprintf(stderr, "dragon node: unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
 
@@ -61,7 +61,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *cfgPath != "" {
 		kv, err := parseKeyValueFile(*cfgPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "dragon cpu: load config %s: %v\n", *cfgPath, err)
+			fmt.Fprintf(stderr, "dragon node: load config %s: %v\n", *cfgPath, err)
 			return 1
 		}
 		applyConf := func(flagName, confKey string, dst *string) {
@@ -74,6 +74,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 			if v, ok := kv[flagName]; ok && v != "" {
 				*dst = v
+				return
 			}
 		}
 		applyConf("listen", "listen", listenFlag)
@@ -97,12 +98,12 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	srvTLS, err := transport.LoadServerTLS(tlsFiles)
 	if err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
+		fmt.Fprintf(stderr, "dragon node: %v\n", err)
 		return 1
 	}
 	cliTLS, err := transport.LoadClientTLS(tlsFiles)
 	if err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
+		fmt.Fprintf(stderr, "dragon node: %v\n", err)
 		return 1
 	}
 
@@ -116,11 +117,11 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if err := transport.ValidateIdentity(nodeID); err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: invalid node identity %q: %v\n", nodeID, err)
+		fmt.Fprintf(stderr, "dragon node: invalid node identity %q: %v\n", nodeID, err)
 		return 1
 	}
 
-	node, err := cpu.NewNode(cpu.Config{
+	nd, err := node.NewNode(node.Config{
 		NodeID:      nodeID,
 		ProcDir:     *procDirFlag,
 		RunDir:      *runDirFlag,
@@ -132,35 +133,35 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ClientTLS:   cliTLS,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
+		fmt.Fprintf(stderr, "dragon node: %v\n", err)
 		return 1
 	}
-	defer func() { _ = node.Close() }()
+	defer func() { _ = nd.Close() }()
 
-	adopted, err := node.Adopt(ctx)
+	adopted, err := nd.Adopt(ctx)
 	if err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: adopt shims: %v\n", err)
+		fmt.Fprintf(stderr, "dragon node: adopt shims: %v\n", err)
 		return 1
 	}
 
-	p9Srv := p9.NewServer(node.Tree(), p9.ServerConfig{})
+	p9Srv := p9.NewServer(nd.Tree(), p9.ServerConfig{})
 	muxSrv, err := transport.NewServer(transport.ServerConfig{
 		TLS:       srvTLS,
 		P9:        p9Srv,
-		SVCDialer: node.SVCDialer(),
+		SVCDialer: nd.SVCDialer(),
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: %v\n", err)
+		fmt.Fprintf(stderr, "dragon node: %v\n", err)
 		return 1
 	}
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", *listenFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: listen %s: %v\n", *listenFlag, err)
+		fmt.Fprintf(stderr, "dragon node: listen %s: %v\n", *listenFlag, err)
 		return 1
 	}
-	node.SetSelfAddrs(*listenFlag, ln.Addr().String())
+	nd.SetSelfAddrs(*listenFlag, ln.Addr().String())
 
 	fmt.Fprintf(stdout, "node=%s addr=%s adopted=%d state=ready version=%s\n",
 		nodeID,
@@ -170,7 +171,7 @@ func runCPU(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	)
 
 	if err := muxSrv.Serve(ctx, ln); err != nil {
-		fmt.Fprintf(stderr, "dragon cpu: serve: %v\n", err)
+		fmt.Fprintf(stderr, "dragon node: serve: %v\n", err)
 		return 1
 	}
 	return 0

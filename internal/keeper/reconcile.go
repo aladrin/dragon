@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aladrin/dragon/internal/cpu"
 	"github.com/aladrin/dragon/internal/jobfile"
+	"github.com/aladrin/dragon/internal/node"
 	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
@@ -30,7 +30,7 @@ type liveProc struct {
 type nodeSnapshot struct {
 	node    *managedNode
 	cli     *p9.Client
-	status  cpu.NodeStatus
+	status  node.NodeStatus
 	drained bool
 	procs   []liveProc
 	svcs    map[string][]svc.Endpoint
@@ -91,7 +91,7 @@ func (k *Keeper) collectClusterSnapshot(ctx context.Context) (*clusterSnapshot, 
 			mn.dropClient(cli)
 			continue
 		}
-		nst, err := cpu.ParseNodeStatus(string(rawSt))
+		nst, err := node.ParseNodeStatus(string(rawSt))
 		if err != nil {
 			mn.dropClient(cli)
 			continue
@@ -384,6 +384,10 @@ func (k *Keeper) Reconcile(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func isSpreadNode(mode jobfile.SpreadMode) bool {
+	return mode == jobfile.SpreadNode || mode == jobfile.SpreadHost
+}
+
 func (k *Keeper) convergeSingleJobLocked(
 	ctx context.Context,
 	snap *clusterSnapshot,
@@ -402,8 +406,8 @@ func (k *Keeper) convergeSingleJobLocked(
 		}
 	}
 
-	// Track which nodes hold a kept or newly placed replica of this job (for spread=host).
-	occupiedHosts := make(map[string]int)
+	// Track which nodes hold a kept or newly placed replica of this job (for spread=node).
+	occupiedNodes := make(map[string]int)
 	nodeProcDelta := make(map[string]int)
 	keepRep := make(map[int]liveProc)
 
@@ -421,7 +425,7 @@ func (k *Keeper) convergeSingleJobLocked(
 			if !nodeEligibleForSpec(findNodeSnap(snap, lp.node.target.Name), spec) {
 				continue
 			}
-			if spec.Spread.Mode == jobfile.SpreadHost && occupiedHosts[lp.node.target.Name] > 0 {
+			if isSpreadNode(spec.Spread.Mode) && occupiedNodes[lp.node.target.Name] > 0 {
 				continue
 			}
 			remoteSpecRaw, rerr := k.readNodeFile(ctx, lp.cli, "/proc/"+lp.status.ID+"/spec")
@@ -434,22 +438,22 @@ func (k *Keeper) convergeSingleJobLocked(
 		for i := range cands {
 			if chosen != nil && cands[i].node == chosen.node && cands[i].status.ID == chosen.status.ID {
 				keepRep[rep] = *chosen
-				occupiedHosts[chosen.node.target.Name]++
+				occupiedNodes[chosen.node.target.Name]++
 			} else {
 				extras = append(extras, cands[i])
 			}
 		}
 	}
 
-	// Pre-validate spread=host / pin feasibility before tearing down existing replicas.
+	// Pre-validate spread=node / pin feasibility before tearing down existing replicas.
 	eligibleCount := 0
 	for _, ns := range snap.nodes {
 		if nodeEligibleForSpec(ns, spec) {
 			eligibleCount++
 		}
 	}
-	if spec.Spread.Mode == jobfile.SpreadHost && eligibleCount < spec.Replicas {
-		return false, fmt.Errorf("keeper: job %s requires %d eligible distinct hosts for spread=host, have %d",
+	if isSpreadNode(spec.Spread.Mode) && eligibleCount < spec.Replicas {
+		return false, fmt.Errorf("keeper: job %s requires %d eligible distinct nodes for spread=node, have %d",
 			mj.name, spec.Replicas, eligibleCount)
 	}
 	if spec.Spread.Mode == jobfile.SpreadPin && eligibleCount == 0 {
@@ -479,7 +483,7 @@ func (k *Keeper) convergeSingleJobLocked(
 			}
 		}
 
-		targetNS, err := selectTargetNode(snap, spec, occupiedHosts, nodeProcDelta)
+		targetNS, err := selectTargetNode(snap, spec, occupiedNodes, nodeProcDelta)
 		if err != nil {
 			return mutated, fmt.Errorf("keeper: schedule %s.%d: %w", mj.name, rep, err)
 		}
@@ -487,11 +491,11 @@ func (k *Keeper) convergeSingleJobLocked(
 		if err != nil {
 			return mutated, err
 		}
-		occupiedHosts[targetNS.node.target.Name]++
+		occupiedNodes[targetNS.node.target.Name]++
 		nodeProcDelta[targetNS.node.target.Name]++
 		mutated = true
 
-		k.emitEvent("replica_ready", fmt.Sprintf("job=%s.%d cpu=%s id=%s",
+		k.emitEvent("replica_ready", fmt.Sprintf("job=%s.%d node=%s id=%s",
 			mj.name, rep, targetNS.node.target.Name, procID))
 
 		// Converge /svc routes immediately after each ready replica during rolling restarts/rollouts.
@@ -546,7 +550,7 @@ func nodeEligibleForSpec(ns *nodeSnapshot, spec *jobfile.Spec) bool {
 func selectTargetNode(
 	snap *clusterSnapshot,
 	spec *jobfile.Spec,
-	occupiedHosts map[string]int,
+	occupiedNodes map[string]int,
 	procDelta map[string]int,
 ) (*nodeSnapshot, error) {
 	var cands []*nodeSnapshot
@@ -554,18 +558,18 @@ func selectTargetNode(
 		if !nodeEligibleForSpec(ns, spec) {
 			continue
 		}
-		if spec.Spread.Mode == jobfile.SpreadHost && occupiedHosts[ns.node.target.Name] > 0 {
+		if isSpreadNode(spec.Spread.Mode) && occupiedNodes[ns.node.target.Name] > 0 {
 			continue
 		}
 		cands = append(cands, ns)
 	}
 	if len(cands) == 0 {
-		return nil, errors.New("no eligible connected undrained CPU node satisfies placement constraints")
+		return nil, errors.New("no eligible connected undrained node satisfies placement constraints")
 	}
 
 	slices.SortFunc(cands, func(a, b *nodeSnapshot) int {
-		occA := occupiedHosts[a.node.target.Name]
-		occB := occupiedHosts[b.node.target.Name]
+		occA := occupiedNodes[a.node.target.Name]
+		occB := occupiedNodes[b.node.target.Name]
 		if occA != occB {
 			return occA - occB
 		}
@@ -574,10 +578,12 @@ func selectTargetNode(
 		if procsA != procsB {
 			return procsA - procsB
 		}
-		if a.status.Load < b.status.Load {
+		loadA := a.status.Load / float64(max(a.status.CPUs, 1))
+		loadB := b.status.Load / float64(max(b.status.CPUs, 1))
+		if loadA < loadB {
 			return -1
 		}
-		if a.status.Load > b.status.Load {
+		if loadA > loadB {
 			return 1
 		}
 		return strings.Compare(a.node.target.Name, b.node.target.Name)

@@ -183,12 +183,12 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 	keeperStoreDir := filepath.Join(t.TempDir(), "keeper-store")
 	t.Cleanup(func() { _ = store.RemoveTree(keeperStoreDir) })
 
-	// 1. Bootstrap cluster PKI (`ca`, `keeper01`, `cpu01`, `cpu02`, `op01`).
+	// 1. Bootstrap cluster PKI (`ca`, `keeper01`, `node0001`, `node0002`, `op01`).
 	for _, argv := range [][]string{
 		{"ca", "init", "-dir", pkiDir, "-cn", "dragon-fleet-ca"},
 		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "keeper01"},
-		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "cpu01"},
-		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "cpu02"},
+		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "node0001"},
+		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "node0002"},
 		{"ca", "sign-client", "-dir", pkiDir, "op01"},
 	} {
 		var out, errOut bytes.Buffer
@@ -251,7 +251,7 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		"root = " + storeRef,
 		`exec = "/bin/worker ` + testCLIWorkerArg + ` fleet-db"`,
 		"replicas = 1",
-		"spread = pin:cpu01",
+		"spread = pin:node0001",
 		"publish = postgres:unix:/svc/listen/pg.sock",
 		"secret = secrets/fleet.sops.json:db_key -> fd:3",
 		"ready = unix:/svc/listen/pg.sock 4s",
@@ -266,7 +266,7 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		"root = " + storeRef,
 		`exec = "/bin/worker ` + testCLIWorkerArg + ` fleet-web"`,
 		"replicas = 1",
-		"spread = pin:cpu02",
+		"spread = pin:node0002",
 		"publish = web:unix:/svc/listen/http.sock",
 		"consume = postgres:unix:/svc/postgres",
 		"secret = secrets/fleet.sops.json:tls_key -> mem:/run/secrets/tls.key",
@@ -277,8 +277,8 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		t.Fatalf("WriteFile web.job: %v", err)
 	}
 
-	// 5. Launch `dragon cpu` daemons for cpu01 and cpu02 (both starting with empty /store!).
-	launchCPUDaemon := func(nodeName string) (string, func()) {
+	// 5. Launch `dragon node` daemons for node0001 and node0002 (both starting with empty /store!).
+	launchNodeDaemon := func(nodeName string) (string, func()) {
 		rtBase, merr := os.MkdirTemp("", "drg-fc-*")
 		if merr != nil {
 			t.Fatalf("MkdirTemp: %v", merr)
@@ -287,13 +287,13 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		runDir := filepath.Join(rtBase, "r")
 		stDir := filepath.Join(rtBase, "st")
 
-		cpuCtx, cpuCancel := context.WithCancel(context.Background())
-		cpuOut := newSyncBuffer()
-		cpuErr := newSyncBuffer()
+		nodeCtx, nodeCancel := context.WithCancel(context.Background())
+		nodeOut := newSyncBuffer()
+		nodeErr := newSyncBuffer()
 		done := make(chan int, 1)
 		go func() {
-			done <- runContext(cpuCtx, []string{
-				"cpu",
+			done <- runContext(nodeCtx, []string{
+				"node",
 				"-listen", "127.0.0.1:0",
 				"-node", nodeName,
 				"-ca", caCert,
@@ -303,10 +303,10 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 				"-run-dir", runDir,
 				"-store-dir", stDir,
 				"-sandbox-mode", "host",
-			}, nil, cpuOut, cpuErr)
+			}, nil, nodeOut, nodeErr)
 		}()
 
-		line := cpuOut.waitContains(t, "state=ready", 4*time.Second)
+		line := nodeOut.waitContains(t, "state=ready", 4*time.Second)
 		var addr string
 		for _, tok := range strings.Fields(line) {
 			if v, ok := strings.CutPrefix(tok, "addr="); ok {
@@ -315,7 +315,7 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 			}
 		}
 		cleanup := func() {
-			cpuCancel()
+			nodeCancel()
 			<-done
 			if leftover, derr := shim.Discover(context.Background(), procDir); derr == nil {
 				for _, cli := range leftover {
@@ -328,10 +328,10 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		return addr, cleanup
 	}
 
-	cpu1Addr, stopCPU1 := launchCPUDaemon("cpu01")
-	defer stopCPU1()
-	cpu2Addr, stopCPU2 := launchCPUDaemon("cpu02")
-	defer stopCPU2()
+	node1Addr, stopNode1 := launchNodeDaemon("node0001")
+	defer stopNode1()
+	node2Addr, stopNode2 := launchNodeDaemon("node0002")
+	defer stopNode2()
 
 	// 6. Write keeper.conf with repeated `node = ...` lines and launch `dragon keeper`.
 	keeperConf := filepath.Join(pkiDir, "keeper.conf")
@@ -345,8 +345,8 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		"age_key = " + ageKeyPath,
 		"store_dir = " + keeperStoreDir,
 		"reconcile_interval = 250ms",
-		"node = cpu01=" + cpu1Addr,
-		"node = cpu02=" + cpu2Addr,
+		"node = node0001=" + node1Addr,
+		"node = node0002=" + node2Addr,
 		"",
 	}, "\n")
 	if err := os.WriteFile(keeperConf, []byte(keeperConfBody), 0o600); err != nil {
@@ -397,11 +397,11 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 		t.Fatalf("dragon ls / on keeper = (%d, %q, %q)", code, out, errStr)
 	}
 	code, out, errStr = execKeeperCLI("ls", "", "/nodes")
-	if code != 0 || strings.Join(strings.Fields(out), ",") != "cpu01,cpu02" {
+	if code != 0 || strings.Join(strings.Fields(out), ",") != "node0001,node0002" {
 		t.Fatalf("dragon ls /nodes = (%d, %q, %q)", code, out, errStr)
 	}
 
-	// 8. Roll out postgres on cpu01 and web on cpu02 via synchronous `dragon write /jobs/<name>/ctl apply`.
+	// 8. Roll out postgres on node0001 and web on node0002 via synchronous `dragon write /jobs/<name>/ctl apply`.
 	if code, _, errStr = execKeeperCLI("write", "", "/jobs/postgres/ctl", "apply"); code != 0 {
 		t.Fatalf("apply postgres failed (%d): %s", code, errStr)
 	}

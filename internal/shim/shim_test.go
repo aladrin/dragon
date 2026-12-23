@@ -237,7 +237,7 @@ func TestHitlessDaemonRestartSecretsAndStreams(t *testing.T) {
 		t.Fatalf("Spec = (%q, %v)", string(specBytes), err)
 	}
 
-	// Simulate `dragon cpu` stopping and restarting: drop cli and re-discover from procDir.
+	// Simulate `dragon node` stopping and restarting: drop cli and re-discover from procDir.
 	cli = nil
 	if err := syscall.Kill(origPID, 0); err != nil {
 		t.Fatalf("workload PID %d died when client disconnected: %v", origPID, err)

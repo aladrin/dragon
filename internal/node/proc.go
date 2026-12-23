@@ -1,4 +1,4 @@
-package cpu
+package node
 
 import (
 	"context"
@@ -128,7 +128,7 @@ func (n *Node) adoptClient(ctx context.Context, cli *shim.Client) error {
 	n.mu.Lock()
 	if _, exists := n.procs[slot.id]; exists {
 		n.mu.Unlock()
-		return fmt.Errorf("cpu: duplicate proc slot %s", slot.id)
+		return fmt.Errorf("node: duplicate proc slot %s", slot.id)
 	}
 	if num, perr := strconv.ParseUint(slot.id, 10, 64); perr == nil && num > n.nextID {
 		n.nextID = num
@@ -192,7 +192,7 @@ func (s *procSlot) waitClient(ctx context.Context) (*shim.Client, error) {
 		select {
 		case <-ch:
 		case <-s.node.bgCtx.Done():
-			return nil, errors.New("cpu: node shutting down")
+			return nil, errors.New("node: node shutting down")
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -205,7 +205,7 @@ func (s *procSlot) setSpecBytes(next []byte) error {
 		return err
 	}
 	if !parsed.MatchesPlatform(runtime.GOOS, runtime.GOARCH) {
-		return fmt.Errorf("cpu: job %q platform constraints (os=%v arch=%v) do not match %s/%s",
+		return fmt.Errorf("node: job %q platform constraints (os=%v arch=%v) do not match %s/%s",
 			parsed.Name, parsed.OS, parsed.Arch, runtime.GOOS, runtime.GOARCH)
 	}
 
@@ -218,7 +218,7 @@ func (s *procSlot) setSpecBytes(next []byte) error {
 		return p9.ErrNotFound
 	}
 	if s.shimCli != nil || s.fetching {
-		return fmt.Errorf("cpu: cannot modify spec of active slot %s (allocate /proc/clone)", s.id)
+		return fmt.Errorf("node: cannot modify spec of active slot %s (allocate /proc/clone)", s.id)
 	}
 	s.spec = parsed
 	s.specRaw = canon
@@ -279,7 +279,7 @@ func (s *procSlot) handleCtl(ctx context.Context, line string) error {
 		}
 		cli := s.client()
 		if cli == nil {
-			return fmt.Errorf("cpu: process %s is not running (state=alloc)", s.id)
+			return fmt.Errorf("node: process %s is not running (state=alloc)", s.id)
 		}
 		return cli.Signal(ctx, fields[1])
 
@@ -294,7 +294,7 @@ func (s *procSlot) handleCtl(ctx context.Context, line string) error {
 			return errors.New("usage: job <name>")
 		}
 		if err := shim.ValidateProcID(fields[1]); err != nil {
-			return fmt.Errorf("cpu: invalid job name %q: %w", fields[1], err)
+			return fmt.Errorf("node: invalid job name %q: %w", fields[1], err)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -302,7 +302,7 @@ func (s *procSlot) handleCtl(ctx context.Context, line string) error {
 			return p9.ErrNotFound
 		}
 		if s.shimCli != nil || s.fetching {
-			return fmt.Errorf("cpu: cannot rename active slot %s", s.id)
+			return fmt.Errorf("node: cannot rename active slot %s", s.id)
 		}
 		s.jobName = fields[1]
 		return nil
@@ -314,7 +314,7 @@ func (s *procSlot) handleCtl(ctx context.Context, line string) error {
 		return s.stageSecret(fields[1], fields[2])
 
 	default:
-		return fmt.Errorf("cpu: unknown proc ctl command %q", fields[0])
+		return fmt.Errorf("node: unknown proc ctl command %q", fields[0])
 	}
 }
 
@@ -324,7 +324,7 @@ func (s *procSlot) stageSecret(target, b64 string) error {
 		var err error
 		raw, err = base64.StdEncoding.DecodeString(b64)
 		if err != nil {
-			return fmt.Errorf("cpu: decode secret payload for %s: %w", target, err)
+			return fmt.Errorf("node: decode secret payload for %s: %w", target, err)
 		}
 	}
 
@@ -337,11 +337,11 @@ func (s *procSlot) stageSecret(target, b64 string) error {
 	}
 	if s.shimCli != nil || s.fetching {
 		sandbox.ZeroBytes(raw)
-		return fmt.Errorf("cpu: cannot stage secrets on active slot %s", s.id)
+		return fmt.Errorf("node: cannot stage secrets on active slot %s", s.id)
 	}
 	if s.spec == nil {
 		sandbox.ZeroBytes(raw)
-		return errors.New("cpu: write spec before staging secrets")
+		return errors.New("node: write spec before staging secrets")
 	}
 
 	matched := false
@@ -353,7 +353,7 @@ func (s *procSlot) stageSecret(target, b64 string) error {
 	}
 	if !matched {
 		sandbox.ZeroBytes(raw)
-		return fmt.Errorf("cpu: secret target %q not declared in spec", target)
+		return fmt.Errorf("node: secret target %q not declared in spec", target)
 	}
 
 	if prev, exists := s.stagedSecrets[target]; exists {
@@ -381,7 +381,7 @@ func (s *procSlot) start(ctx context.Context) error {
 	}
 	if s.spec == nil {
 		s.mu.Unlock()
-		return fmt.Errorf("cpu: proc %s has no jobfile spec", s.id)
+		return fmt.Errorf("node: proc %s has no jobfile spec", s.id)
 	}
 	cli := s.shimCli
 	spec := s.spec
@@ -402,7 +402,7 @@ func (s *procSlot) start(ctx context.Context) error {
 				for i := range payloads {
 					sandbox.ZeroBytes(payloads[i].Data)
 				}
-				return fmt.Errorf("cpu: missing unsealed secret for %s", tkey)
+				return fmt.Errorf("node: missing unsealed secret for %s", tkey)
 			}
 			cp := make([]byte, len(data))
 			copy(cp, data)
@@ -767,7 +767,7 @@ func writeSpecBuffer(mu *sync.Mutex, buf *[]byte, truncNext *bool, slot *procSlo
 	}
 	end := offset + int64(len(p))
 	if end > vfs.MaxBufferSize {
-		return 0, fmt.Errorf("cpu: spec exceeds %d byte ceiling", vfs.MaxBufferSize)
+		return 0, fmt.Errorf("node: spec exceeds %d byte ceiling", vfs.MaxBufferSize)
 	}
 
 	mu.Lock()

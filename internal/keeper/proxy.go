@@ -16,7 +16,7 @@ import (
 
 type clientGetter func(ctx context.Context) (*p9.Client, error)
 
-// remoteProxyNode mounts a remote CPU server's 9P2000 path inside the keeper's
+// remoteProxyNode mounts a remote compute node's 9P2000 path inside the keeper's
 // synthetic VFS (used for both /nodes/<host>/... and /jobs/<name>/<replica>/...).
 type remoteProxyNode struct {
 	name       string
@@ -98,7 +98,7 @@ func (n *remoteProxyNode) Open(ctx context.Context, mode uint8) (p9.Handle, p9.Q
 		return nil, p9.Qid{}, 0, err
 	}
 	qid := st.Qid
-	qid.Path = proxyQidPath(n.scope, n.remotePath, st.Qid.Path)
+	qid.Path = proxyQidPath(n.scope, n.remotePath, qid.Path)
 
 	if st.Qid.Type&p9.QTDIR != 0 || st.Mode&p9.DMDIR != 0 {
 		if mode&3 != p9.OREAD || mode&(p9.OTRUNC|p9.ORCLOSE) != 0 {
@@ -138,7 +138,7 @@ type remoteFileHandle struct {
 
 // ReadAt forwards a single 9P Tread via ReadChunk so blocking streams
 // (/events, /proc/<id>/stdout, /proc/<id>/wait) stream line-by-line and
-// propagate 9P Tflush context cancellation directly to the remote CPU server.
+// propagate 9P Tflush context cancellation directly to the remote compute node.
 func (h *remoteFileHandle) ReadAt(ctx context.Context, p []byte, offset int64) (int, error) {
 	if offset < 0 {
 		return 0, p9.ErrBadOffset

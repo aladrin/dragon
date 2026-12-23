@@ -1,6 +1,6 @@
 //go:build !linux && !openbsd && !freebsd && !netbsd && !dragonfly
 
-package cpu
+package node
 
 func readOSHostMetrics() HostMetrics {
 	return HostMetrics{}

@@ -11,14 +11,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aladrin/dragon/internal/cpu"
+	"github.com/aladrin/dragon/internal/node"
 	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/transport"
 )
 
 const defaultNodeFlushTimeout = 500 * time.Millisecond
 
-// NodeTarget declares a CPU server managed and mounted under /nodes/<Name>.
+// NodeTarget declares a compute node managed and mounted under /nodes/<Name>.
 type NodeTarget struct {
 	Name string
 	Addr string
@@ -31,7 +31,7 @@ type managedNode struct {
 	client       *p9.Client
 	drained      bool
 	claimedEpoch uint64
-	lastStatus   cpu.NodeStatus
+	lastStatus   node.NodeStatus
 	hasStatus    bool
 	storePushed  string
 	routesPushed map[string]string
@@ -178,13 +178,13 @@ func (k *Keeper) getOrDialNodeClient(ctx context.Context, mn *managedNode) (*p9.
 	mn.watchCancel = k.watchNodeEvents(mn, cli)
 	mn.mu.Unlock()
 
-	k.emitEvent("node_up", fmt.Sprintf("cpu=%s addr=%s", mn.target.Name, mn.target.Addr))
+	k.emitEvent("node_up", fmt.Sprintf("node=%s addr=%s", mn.target.Name, mn.target.Addr))
 	return cli, nil
 }
 
-// connectAndClaimNodes dials all reachable CPU servers, establishes a strictly
+// connectAndClaimNodes dials all reachable compute nodes, establishes a strictly
 // monotonic cluster epoch on initial boot, claims any newly connected/rebooted
-// CPU servers, and self-fences if a newer keeper holds a higher epoch.
+// compute nodes, and self-fences if a newer keeper holds a higher epoch.
 func (k *Keeper) connectAndClaimNodes(ctx context.Context) error {
 	if err := k.ensureNotFenced(); err != nil {
 		return err
@@ -197,7 +197,7 @@ func (k *Keeper) connectAndClaimNodes(ctx context.Context) error {
 	type observed struct {
 		mn  *managedNode
 		cli *p9.Client
-		st  cpu.NodeStatus
+		st  node.NodeStatus
 	}
 	var live []observed
 	var maxObserved uint64
@@ -210,10 +210,10 @@ func (k *Keeper) connectAndClaimNodes(ctx context.Context) error {
 		rawSt, err := k.readNodeFile(ctx, cli, "/status")
 		if err != nil {
 			mn.dropClient(cli)
-			k.emitEvent("node_down", fmt.Sprintf("cpu=%s err=%q", mn.target.Name, err.Error()))
+			k.emitEvent("node_down", fmt.Sprintf("node=%s err=%q", mn.target.Name, err.Error()))
 			continue
 		}
-		st, err := cpu.ParseNodeStatus(string(rawSt))
+		st, err := node.ParseNodeStatus(string(rawSt))
 		if err != nil {
 			mn.dropClient(cli)
 			continue
@@ -270,7 +270,7 @@ func (k *Keeper) connectAndClaimNodes(ctx context.Context) error {
 			ob.mn.claimedEpoch = curEpoch
 			ob.mn.lastStatus = ob.st
 			ob.mn.mu.Unlock()
-			k.emitEvent("node_claim", fmt.Sprintf("cpu=%s epoch=%d", ob.mn.target.Name, curEpoch))
+			k.emitEvent("node_claim", fmt.Sprintf("node=%s epoch=%d", ob.mn.target.Name, curEpoch))
 		}
 
 		if err := k.pushStoreUpstream(ctx, ob.mn, ob.cli); err != nil {
@@ -346,7 +346,7 @@ func (k *Keeper) watchNodeEvents(mn *managedNode, cli *p9.Client) context.Cancel
 			if rerr != nil {
 				if !errors.Is(rerr, context.Canceled) && watchCtx.Err() == nil {
 					mn.dropClient(cli)
-					k.emitEvent("node_down", fmt.Sprintf("cpu=%s err=%q", mn.target.Name, rerr.Error()))
+					k.emitEvent("node_down", fmt.Sprintf("node=%s err=%q", mn.target.Name, rerr.Error()))
 					k.triggerReconcile()
 				}
 				return

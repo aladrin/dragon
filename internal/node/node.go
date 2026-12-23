@@ -1,4 +1,4 @@
-package cpu
+package node
 
 import (
 	"bufio"
@@ -21,7 +21,7 @@ import (
 	"github.com/aladrin/dragon/internal/vfs"
 )
 
-// Config configures a stateless dragon cpu server instance.
+// Config configures a stateless dragon compute node instance.
 type Config struct {
 	NodeID      string
 	Executable  string
@@ -38,11 +38,12 @@ type Config struct {
 	MetricsFn   func() HostMetrics
 }
 
-// NodeStatus holds the fixed-column fields of dragonfs(4) /status on a CPU server.
+// NodeStatus holds the key=value fields of dragonfs(4) /status on a compute node.
 type NodeStatus struct {
 	Node       string
 	OS         string
 	Arch       string
+	CPUs       int
 	Epoch      uint64
 	Keeper     string
 	UpSec      int64
@@ -54,11 +55,16 @@ type NodeStatus struct {
 
 // FormatLine renders NodeStatus as the canonical 1-line dragonfs(4) /status record.
 func (s NodeStatus) FormatLine() string {
+	cpus := s.CPUs
+	if cpus <= 0 {
+		cpus = 1
+	}
 	return fmt.Sprintf(
-		"node=%s os=%s arch=%s epoch=%d keeper=%s up=%d load=%.2f mem_used_mb=%d mem_total_mb=%d procs=%d",
+		"node=%s os=%s arch=%s cpus=%d epoch=%d keeper=%s up=%d load=%.2f mem_used_mb=%d mem_total_mb=%d procs=%d",
 		s.Node,
 		s.OS,
 		s.Arch,
+		cpus,
 		s.Epoch,
 		s.Keeper,
 		s.UpSec,
@@ -74,12 +80,12 @@ func ParseNodeStatus(line string) (NodeStatus, error) {
 	var st NodeStatus
 	fields := strings.Fields(strings.TrimSpace(line))
 	if len(fields) == 0 {
-		return st, errors.New("cpu: empty status line")
+		return st, errors.New("node: empty status line")
 	}
 	for _, f := range fields {
 		k, v, ok := strings.Cut(f, "=")
 		if !ok {
-			return st, fmt.Errorf("cpu: malformed status token %q", f)
+			return st, fmt.Errorf("node: malformed status token %q", f)
 		}
 		switch k {
 		case "node":
@@ -88,10 +94,16 @@ func ParseNodeStatus(line string) (NodeStatus, error) {
 			st.OS = v
 		case "arch":
 			st.Arch = v
+		case "cpus":
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return st, fmt.Errorf("node: invalid cpus %q", v)
+			}
+			st.CPUs = n
 		case "epoch":
 			n, err := strconv.ParseUint(v, 10, 64)
 			if err != nil {
-				return st, fmt.Errorf("cpu: invalid epoch %q", v)
+				return st, fmt.Errorf("node: invalid epoch %q", v)
 			}
 			st.Epoch = n
 		case "keeper":
@@ -99,43 +111,43 @@ func ParseNodeStatus(line string) (NodeStatus, error) {
 		case "up":
 			n, err := strconv.ParseInt(v, 10, 64)
 			if err != nil {
-				return st, fmt.Errorf("cpu: invalid up %q", v)
+				return st, fmt.Errorf("node: invalid up %q", v)
 			}
 			st.UpSec = n
 		case "load":
 			fl, err := strconv.ParseFloat(v, 64)
 			if err != nil {
-				return st, fmt.Errorf("cpu: invalid load %q", v)
+				return st, fmt.Errorf("node: invalid load %q", v)
 			}
 			st.Load = fl
 		case "mem_used_mb":
 			n, err := strconv.ParseUint(v, 10, 64)
 			if err != nil {
-				return st, fmt.Errorf("cpu: invalid mem_used_mb %q", v)
+				return st, fmt.Errorf("node: invalid mem_used_mb %q", v)
 			}
 			st.MemUsedMB = n
 		case "mem_total_mb":
 			n, err := strconv.ParseUint(v, 10, 64)
 			if err != nil {
-				return st, fmt.Errorf("cpu: invalid mem_total_mb %q", v)
+				return st, fmt.Errorf("node: invalid mem_total_mb %q", v)
 			}
 			st.MemTotalMB = n
 		case "procs":
 			n, err := strconv.Atoi(v)
 			if err != nil {
-				return st, fmt.Errorf("cpu: invalid procs %q", v)
+				return st, fmt.Errorf("node: invalid procs %q", v)
 			}
 			st.Procs = n
 		}
 	}
 	if st.Node == "" || st.OS == "" || st.Arch == "" || st.Keeper == "" {
-		return st, fmt.Errorf("cpu: incomplete status line %q", line)
+		return st, fmt.Errorf("node: incomplete status line %q", line)
 	}
 	return st, nil
 }
 
 // Node manages the synthetic dragonfs(4) hierarchy, content-addressed /store,
-// local + cross-node /svc splicer, and detached shim table for one CPU server.
+// local + cross-node /svc splicer, and detached shim table for one compute node.
 type Node struct {
 	cfg       Config
 	startedAt time.Time
@@ -161,11 +173,11 @@ type Node struct {
 	procs     map[string]*procSlot
 }
 
-// NewNode initializes a stateless CPU server VFS rooted at /.
+// NewNode initializes a stateless compute node VFS rooted at /.
 func NewNode(cfg Config) (*Node, error) {
 	cfg.NodeID = strings.TrimSpace(cfg.NodeID)
 	if err := transport.ValidateIdentity(cfg.NodeID); err != nil {
-		return nil, fmt.Errorf("cpu: invalid node identity %q: %w", cfg.NodeID, err)
+		return nil, fmt.Errorf("node: invalid node identity %q: %w", cfg.NodeID, err)
 	}
 	if cfg.ProcDir == "" {
 		cfg.ProcDir = shim.DefaultProcDir
@@ -186,7 +198,7 @@ func NewNode(cfg Config) (*Node, error) {
 		cfg.SandboxMode = sandbox.ModeStrict
 	}
 	if cfg.SandboxMode != sandbox.ModeStrict && cfg.SandboxMode != sandbox.ModeHost {
-		return nil, fmt.Errorf("cpu: unsupported sandbox mode %q", cfg.SandboxMode)
+		return nil, fmt.Errorf("node: unsupported sandbox mode %q", cfg.SandboxMode)
 	}
 	if cfg.StopGrace <= 0 {
 		cfg.StopGrace = shim.DefaultStopGrace
@@ -197,7 +209,7 @@ func NewNode(cfg Config) (*Node, error) {
 	storeAddr := strings.TrimSpace(cfg.StoreAddr)
 	if storeAddr != "" {
 		if err := validateHostPort(storeAddr); err != nil {
-			return nil, fmt.Errorf("cpu: invalid store_addr %q: %w", storeAddr, err)
+			return nil, fmt.Errorf("node: invalid store_addr %q: %w", storeAddr, err)
 		}
 	}
 
@@ -237,17 +249,17 @@ func NewNode(cfg Config) (*Node, error) {
 	)
 	n.tree = vfs.NewTree(n.rootDir)
 
-	n.emitEvent("boot", fmt.Sprintf("arch=%s/%s", runtime.GOOS, runtime.GOARCH))
+	n.emitEvent("boot", fmt.Sprintf("arch=%s/%s cpus=%d", runtime.GOOS, runtime.GOARCH, runtime.NumCPU()))
 	return n, nil
 }
 
-// Tree returns the attachable 9P2000 synthetic filesystem for this CPU server.
+// Tree returns the attachable 9P2000 synthetic filesystem for this compute node.
 func (n *Node) Tree() *vfs.Tree { return n.tree }
 
 // Store returns the content-addressed artifact Store backing /store.
 func (n *Node) Store() *store.Store { return n.store }
 
-// Services returns the L4 /svc Registry for this CPU server.
+// Services returns the L4 /svc Registry for this compute node.
 func (n *Node) Services() *svc.Registry { return n.svc }
 
 // SVCDialer returns the transport.SVCDialer serving inbound DRAGON/1 SVC streams.
@@ -301,11 +313,16 @@ func (n *Node) Status() NodeStatus {
 		up = 0
 	}
 	hm := n.cfg.MetricsFn()
+	cpus := hm.CPUs
+	if cpus <= 0 {
+		cpus = runtime.NumCPU()
+	}
 
 	return NodeStatus{
 		Node:       n.cfg.NodeID,
 		OS:         runtime.GOOS,
 		Arch:       runtime.GOARCH,
+		CPUs:       cpus,
 		Epoch:      epoch,
 		Keeper:     keeper,
 		UpSec:      up,

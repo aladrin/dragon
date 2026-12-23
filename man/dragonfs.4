@@ -1,4 +1,4 @@
-.Dd December 22, 2026
+.Dd December 23, 2026
 .Dt DRAGONFS 4
 .Os
 .Sh NAME
@@ -6,7 +6,7 @@
 .Nd synthetic 9P2000 control, telemetry, and artifact filesystem exported by dragon
 .Sh DESCRIPTION
 Both
-.Nm dragon Cm cpu
+.Nm dragon Cm node
 and
 .Nm dragon Cm keeper
 export plain UTF-8 synthetic filesystems over 9P2000 negotiated at
@@ -18,10 +18,10 @@ blocks until the requested state transition succeeds or returns a descriptive
 9P2000
 .Ql Rerror
 string.
-.Ss CPU Server Hierarchy
+.Ss Compute Node Hierarchy
 .Bl -tag -width "/proc/<id>/status" -compact
 .It Pa /status
-Single-line fixed-column node telemetry, epoch, and active process count.
+Single-line fixed-column node telemetry, CPU count, epoch, and active process count.
 .It Pa /ctl
 Accepts
 .Ql claim <epoch> <keeper> ,
@@ -74,7 +74,7 @@ Accepts
 and
 .Ql gc [grace] .
 .It Pa /nodes/<host>/...
-Live passthrough 9P2000 mount of each managed CPU server.
+Live passthrough 9P2000 mount of each managed compute node.
 .It Pa /svc/<name>
 Converged fleet service placement table.
 .It Pa /jobs/<name>/spec
@@ -90,7 +90,7 @@ Accepts
 and
 .Ql scale <n> .
 .It Pa /jobs/<name>/<replica>/...
-Live passthrough union view into the hosting CPU server's
+Live passthrough union view into the hosting compute node's
 .Pa /proc/<id>/
 directory.
 .El

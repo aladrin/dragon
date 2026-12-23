@@ -21,7 +21,7 @@ workdir   = /
 os        = linux,openbsd
 arch      = amd64
 replicas  = 2
-spread    = host          # host ( max 1 per node ) | any | pin:<nodename>
+spread    = node          # node ( max 1 per node ) | any | pin:<nodename>
 
 # Resource ceilings & lifecycle
 uid       = 10001
@@ -55,7 +55,7 @@ root      = /store/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00
 exec      = "/opt/solver/bin/solve -mesh /data/mesh.bin -tag #run1"
 os        = linux
 arch      = amd64
-spread    = pin:cpu-gpu01
+spread    = pin:node0001
 cpuset    = 0-15
 numa_mems = 0,2-3
 mem_max   = 128G
@@ -92,7 +92,7 @@ func TestParseAndRoundTripBlueprintWebJob(t *testing.T) {
 	if spec.MatchesPlatform("linux", "arm64") || spec.MatchesPlatform("freebsd", "amd64") {
 		t.Fatal("expected web.job not to match arm64 or freebsd")
 	}
-	if spec.Replicas != 2 || spec.Spread.Mode != SpreadHost {
+	if spec.Replicas != 2 || spec.Spread.Mode != SpreadNode {
 		t.Fatalf("placement = replicas:%d spread:%+v", spec.Replicas, spec.Spread)
 	}
 	if !spec.HasUID || spec.UID != 10001 || !spec.HasGID || spec.GID != 10001 {
@@ -119,6 +119,14 @@ func TestParseAndRoundTripBlueprintWebJob(t *testing.T) {
 	if reparsed.Format() != formatted {
 		t.Fatal("Format() is not idempotent across second pass")
 	}
+
+	aliasSpec, err := ParseString(strings.Replace(blueprintWebJob, "spread    = node", "spread    = host", 1))
+	if err != nil {
+		t.Fatalf("ParseString(spread=host alias): %v", err)
+	}
+	if aliasSpec.Spread.Mode != SpreadNode || aliasSpec.Format() != formatted {
+		t.Fatalf("spread=host alias did not normalize to spread=node: %+v", aliasSpec.Spread)
+	}
 }
 
 func TestParseAndRoundTripHPCJobAndParseFile(t *testing.T) {
@@ -131,7 +139,7 @@ func TestParseAndRoundTripHPCJobAndParseFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFile(solver-gpu.job): %v", err)
 	}
-	if spec.Spread.Mode != SpreadPin || spec.Spread.Node != "cpu-gpu01" {
+	if spec.Spread.Mode != SpreadPin || spec.Spread.Node != "node0001" {
 		t.Fatalf("Spread = %+v", spec.Spread)
 	}
 	if spec.CPUSet != "0-15" || spec.NUMAMems != "0,2-3" {

@@ -1,4 +1,4 @@
-.Dd December 22, 2026
+.Dd December 23, 2026
 .Dt DRAGON 8
 .Os
 .Sh NAME
@@ -6,7 +6,7 @@
 .Nd Plan 9-inspired stateless workload orchestrator and 9P2000 client
 .Sh SYNOPSIS
 .Nm dragon
-.Cm cpu
+.Cm node
 .Op Fl config Ar file
 .Op Fl listen Ar host:port
 .Nm dragon
@@ -63,12 +63,12 @@ TCP port (default
 .Pp
 Daemons hold zero external SQL or distributed key-value databases:
 .Bl -tag -width "dragon keeper"
-.It Nm dragon Cm cpu
+.It Nm dragon Cm node
 Supervises isolated workloads through detached per-process
 .Nm dragon Cm shim
 wrappers so daemon restarts and binary upgrades never interrupt running jobs.
 .It Nm dragon Cm keeper
-Mounts configured CPU servers under
+Mounts configured compute nodes under
 .Pa /nodes/ ,
 claims a strictly monotonic cluster fencing epoch, unseals SOPS and age secrets
 strictly in memory, converges cross-host
@@ -94,8 +94,8 @@ directory for
 .El
 .Sh FILES
 .Bl -tag -width "/etc/dragon/keeper.conf" -compact
-.It Pa /etc/dragon/cpu.conf
-CPU server configuration file.
+.It Pa /etc/dragon/node.conf
+Compute node daemon configuration file.
 .It Pa /etc/dragon/keeper.conf
 Keeper daemon configuration file.
 .It Pa /etc/dragon/jobs/*.job

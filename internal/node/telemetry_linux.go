@@ -1,6 +1,6 @@
 //go:build linux
 
-package cpu
+package node
 
 import (
 	"os"

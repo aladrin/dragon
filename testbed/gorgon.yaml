@@ -36,8 +36,8 @@ machines:
         args: ["keeper", "keeper01", "10.241.20.10"]
         privileged: true
 
-  cpu01:
-    hostname: cpu01
+  node0001:
+    hostname: node0001
     box: rockylinux/9
     cpus: 1
     memory: 1024
@@ -46,19 +46,19 @@ machines:
       - network: dragon-lan
         ip: 10.241.20.11/24
     provision:
-      - name: upload-cpu01-bundle
+      - name: upload-node0001-bundle
         type: file
-        source: payload/cpu01
+        source: payload/node0001
         destination: /tmp/dragon-stage
         privileged: true
-      - name: setup-cpu01
+      - name: setup-node0001
         type: shell
         path: scripts/setup-node.sh
-        args: ["cpu", "cpu01", "10.241.20.11"]
+        args: ["node", "node0001", "10.241.20.11"]
         privileged: true
 
-  cpu02:
-    hostname: cpu02
+  node0002:
+    hostname: node0002
     box: openbsd/8.0
     cpus: 1
     memory: 768
@@ -67,19 +67,19 @@ machines:
       - network: dragon-lan
         ip: 10.241.20.12/24
     provision:
-      - name: upload-cpu02-bundle
+      - name: upload-node0002-bundle
         type: file
-        source: payload/cpu02
+        source: payload/node0002
         destination: /tmp/dragon-stage
         privileged: true
-      - name: setup-cpu02
+      - name: setup-node0002
         type: shell
         path: scripts/setup-node.sh
-        args: ["cpu", "cpu02", "10.241.20.12"]
+        args: ["node", "node0002", "10.241.20.12"]
         privileged: true
 
-  cpu03:
-    hostname: cpu03
+  node0003:
+    hostname: node0003
     box: debian/bookworm-arm64
     arch: arm64
     cpus: 2
@@ -89,13 +89,13 @@ machines:
       - network: dragon-lan
         ip: 10.241.20.13/24
     provision:
-      - name: upload-cpu03-bundle
+      - name: upload-node0003-bundle
         type: file
-        source: payload/cpu03
+        source: payload/node0003
         destination: /tmp/dragon-stage
         privileged: true
-      - name: setup-cpu03
+      - name: setup-node0003
         type: shell
         path: scripts/setup-node.sh
-        args: ["cpu", "cpu03", "10.241.20.13"]
+        args: ["node", "node0003", "10.241.20.13"]
         privileged: true

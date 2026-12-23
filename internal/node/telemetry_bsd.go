@@ -1,6 +1,6 @@
 //go:build openbsd || freebsd || netbsd || dragonfly
 
-package cpu
+package node
 
 import (
 	"encoding/binary"

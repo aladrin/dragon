@@ -1,12 +1,12 @@
 [Unit]
-Description=dragon stateless 9P2000 CPU server
+Description=dragon stateless 9P2000 compute node daemon
 Documentation=man:dragon(8) man:dragonfs(4) man:jobfile(5)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/dragon cpu -config /etc/dragon/cpu.conf
+ExecStart=/usr/local/sbin/dragon node -config /etc/dragon/node.conf
 Restart=always
 RestartSec=2s
 # KillMode=process preserves detached 'dragon shim' supervisors across daemon upgrades.

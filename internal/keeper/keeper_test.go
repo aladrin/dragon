@@ -16,7 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aladrin/dragon/internal/cpu"
+	"github.com/aladrin/dragon/internal/jobfile"
+	"github.com/aladrin/dragon/internal/node"
 	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/secrets"
@@ -147,9 +148,9 @@ type testClusterHarness struct {
 	caKey  string
 	opTLS  *tls.Config
 
-	cpuNodes []*cpu.Node
-	cpuAddrs []string
-	targets  []NodeTarget
+	nodes     []*node.Node
+	nodeAddrs []string
+	targets   []NodeTarget
 }
 
 func (h *testClusterHarness) signNodePair(t *testing.T, id string) (*tls.Config, *tls.Config) {
@@ -225,30 +226,30 @@ func setupTestCluster(t *testing.T, nodeNames ...string) *testClusterHarness {
 		storeDir := filepath.Join(rtBase, "st")
 
 		sTLS, cTLS := h.signNodePair(t, name)
-		node, err := cpu.NewNode(cpu.Config{
+		n, err := node.NewNode(node.Config{
 			NodeID:      name,
 			ProcDir:     procDir,
 			RunDir:      runDir,
 			StoreDir:    storeDir,
 			SandboxMode: sandbox.ModeHost,
 			ClientTLS:   cTLS,
-			MetricsFn: func() cpu.HostMetrics {
-				return cpu.HostMetrics{Load1: 0.10, MemUsedMB: 1024, MemTotalMB: 16384}
+			MetricsFn: func() node.HostMetrics {
+				return node.HostMetrics{CPUs: 4, Load1: 0.10, MemUsedMB: 1024, MemTotalMB: 16384}
 			},
 		})
 		if err != nil {
-			t.Fatalf("cpu.NewNode(%s): %v", name, err)
+			t.Fatalf("node.NewNode(%s): %v", name, err)
 		}
 
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("Listen(%s): %v", name, err)
 		}
-		node.SetSelfAddrs(ln.Addr().String())
+		n.SetSelfAddrs(ln.Addr().String())
 		muxSrv, err := transport.NewServer(transport.ServerConfig{
 			TLS:       sTLS,
-			P9:        p9.NewServer(node.Tree(), p9.ServerConfig{}),
-			SVCDialer: node.SVCDialer(),
+			P9:        p9.NewServer(n.Tree(), p9.ServerConfig{}),
+			SVCDialer: n.SVCDialer(),
 		})
 		if err != nil {
 			t.Fatalf("transport.NewServer(%s): %v", name, err)
@@ -263,7 +264,7 @@ func setupTestCluster(t *testing.T, nodeNames ...string) *testClusterHarness {
 		pDir := procDir
 		sDir := storeDir
 		rBase := rtBase
-		nRef := node
+		nRef := n
 		t.Cleanup(func() {
 			srvCancel()
 			_ = ln.Close()
@@ -279,8 +280,8 @@ func setupTestCluster(t *testing.T, nodeNames ...string) *testClusterHarness {
 			_ = os.RemoveAll(rBase)
 		})
 
-		h.cpuNodes = append(h.cpuNodes, node)
-		h.cpuAddrs = append(h.cpuAddrs, ln.Addr().String())
+		h.nodes = append(h.nodes, n)
+		h.nodeAddrs = append(h.nodeAddrs, ln.Addr().String())
 		h.targets = append(h.targets, NodeTarget{Name: name, Addr: ln.Addr().String()})
 	}
 	return h
@@ -330,8 +331,39 @@ func startKeeperServer(t *testing.T, h *testClusterHarness, keeperID string, cfg
 	return kp, ln.Addr().String(), stop
 }
 
+func TestSelectTargetNodeNormalizesLoadByCPUs(t *testing.T) {
+	mnSmall := newManagedNode(NodeTarget{Name: "node0001", Addr: "127.0.0.1:5641"})
+	mnBig := newManagedNode(NodeTarget{Name: "node0002", Addr: "127.0.0.1:5642"})
+	snap := &clusterSnapshot{
+		nodes: []*nodeSnapshot{
+			{
+				node:   mnSmall,
+				status: node.NodeStatus{Node: "node0001", OS: "linux", Arch: "amd64", CPUs: 2, Load: 1.50, MemTotalMB: 16384},
+			},
+			{
+				node:   mnBig,
+				status: node.NodeStatus{Node: "node0002", OS: "linux", Arch: "amd64", CPUs: 16, Load: 4.00, MemTotalMB: 65536},
+			},
+		},
+	}
+	spec := &jobfile.Spec{
+		Name:     "solver",
+		OS:       []string{"linux"},
+		Arch:     []string{"amd64"},
+		Replicas: 1,
+		Spread:   jobfile.SpreadSpec{Mode: jobfile.SpreadNode},
+	}
+	chosen, err := selectTargetNode(snap, spec, map[string]int{}, map[string]int{})
+	if err != nil {
+		t.Fatalf("selectTargetNode: %v", err)
+	}
+	if chosen.node.target.Name != "node0002" {
+		t.Fatalf("chosen node = %s, want node0002 (0.25 load/core < 0.75 load/core)", chosen.node.target.Name)
+	}
+}
+
 func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
-	cluster := setupTestCluster(t, "cpu01", "cpu02")
+	cluster := setupTestCluster(t, "node0001", "node0002")
 
 	jobsDir := filepath.Join(t.TempDir(), "jobs")
 	secDir := filepath.Join(jobsDir, "secrets")
@@ -401,7 +433,7 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 		"root = /store/" + hash,
 		`exec = "/bin/worker ` + testKeeperWorkerArg + ` db-provider"`,
 		"replicas = 1",
-		"spread = pin:cpu02",
+		"spread = pin:node0002",
 		"publish = postgres:unix:/svc/listen/pg.sock",
 		"secret = secrets/db.age:raw -> fd:3",
 		"ready = unix:/svc/listen/pg.sock 4s",
@@ -416,7 +448,7 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 		"root = /store/" + hash,
 		`exec = "/bin/worker ` + testKeeperWorkerArg + ` web-consumer"`,
 		"replicas = 2",
-		"spread = host",
+		"spread = node",
 		"publish = web:unix:/svc/listen/http.sock",
 		"consume = postgres:unix:/svc/postgres",
 		"secret = secrets/web.age:raw -> mem:/run/secrets/api.key",
@@ -452,13 +484,13 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 	}
 	defer func() { _ = opCli.Close() }()
 
-	cpu1StRaw, err := opCli.ReadFile(ctx, "/nodes/cpu01/status")
+	node1StRaw, err := opCli.ReadFile(ctx, "/nodes/node0001/status")
 	if err != nil {
-		t.Fatalf("ReadFile(/nodes/cpu01/status): %v", err)
+		t.Fatalf("ReadFile(/nodes/node0001/status): %v", err)
 	}
-	cpu1St, err := cpu.ParseNodeStatus(string(cpu1StRaw))
-	if err != nil || cpu1St.Epoch != 1 || cpu1St.Keeper != "keeper01" {
-		t.Fatalf("cpu01 status = (%+v, %v)", cpu1St, err)
+	node1St, err := node.ParseNodeStatus(string(node1StRaw))
+	if err != nil || node1St.CPUs != 4 || node1St.Epoch != 1 || node1St.Keeper != "keeper01" {
+		t.Fatalf("node0001 status = (%+v, %v)", node1St, err)
 	}
 
 	if err := opCli.WriteFile(ctx, "/jobs/postgres/ctl", []byte("apply\n"), false); err != nil {
@@ -468,9 +500,9 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 		t.Fatalf("apply web: %v", err)
 	}
 
-	for i, n := range cluster.cpuNodes {
+	for i, n := range cluster.nodes {
 		if err := n.Store().Verify(hash); err != nil {
-			t.Fatalf("cpuNode[%d] store verify failed: %v", i, err)
+			t.Fatalf("nodes[%d] store verify failed: %v", i, err)
 		}
 	}
 
@@ -500,8 +532,8 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 	}
 
 	svcWebRaw, err := opCli.ReadFile(ctx, "/svc/web")
-	if err != nil || !strings.Contains(string(svcWebRaw), "cpu01:") || !strings.Contains(string(svcWebRaw), "cpu02:") {
-		t.Fatalf("/svc/web = (%q, %v), want both cpu01 and cpu02", string(svcWebRaw), err)
+	if err != nil || !strings.Contains(string(svcWebRaw), "node0001:") || !strings.Contains(string(svcWebRaw), "node0002:") {
+		t.Fatalf("/svc/web = (%q, %v), want both node0001 and node0002", string(svcWebRaw), err)
 	}
 
 	if err := opCli.WriteFile(ctx, "/jobs/web/ctl", []byte("scale 1\n"), false); err != nil {
@@ -511,12 +543,12 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(/jobs/web/status): %v", err)
 	}
-	drainTarget := "cpu01"
-	otherHost := "cpu02"
-	if strings.Contains(string(webStBeforeDrain), "0:cpu02/") {
-		drainTarget = "cpu02"
-		otherHost = "cpu01"
-		unpinnedPG := strings.Replace(pgJob, "spread = pin:cpu02", "spread = host", 1)
+	drainTarget := "node0001"
+	otherNode := "node0002"
+	if strings.Contains(string(webStBeforeDrain), "0:node0002/") {
+		drainTarget = "node0002"
+		otherNode = "node0001"
+		unpinnedPG := strings.Replace(pgJob, "spread = pin:node0002", "spread = node", 1)
 		if err := opCli.WriteFile(ctx, "/jobs/postgres/spec", []byte(unpinnedPG), true); err != nil {
 			t.Fatalf("unpin postgres: %v", err)
 		}
@@ -525,9 +557,9 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 		t.Fatalf("drain %s: %v", drainTarget, err)
 	}
 	webStAfterDrain, err := opCli.ReadFile(ctx, "/jobs/web/status")
-	if err != nil || !strings.Contains(string(webStAfterDrain), "0:"+otherHost+"/") {
+	if err != nil || !strings.Contains(string(webStAfterDrain), "0:"+otherNode+"/") {
 		t.Fatalf("after draining %s, /jobs/web/status = %q, want migration to %s",
-			drainTarget, string(webStAfterDrain), otherHost)
+			drainTarget, string(webStAfterDrain), otherNode)
 	}
 	if err := opCli.WriteFile(ctx, "/ctl", []byte("undrain "+drainTarget+"\n"), false); err != nil {
 		t.Fatalf("undrain %s: %v", drainTarget, err)

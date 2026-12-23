@@ -87,9 +87,9 @@ stage_workspace() {
 	"${HOST_DRAGON}" ca init -dir "${PKI_DIR}" -cn dragon-testbed-ca -force >/dev/null
 	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.10,127.0.0.1,keeper01" -force keeper01 >/dev/null
 	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.10,127.0.0.1,keeper02" -force keeper02 >/dev/null
-	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.11,127.0.0.1,cpu01" -force cpu01 >/dev/null
-	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.12,127.0.0.1,cpu02" -force cpu02 >/dev/null
-	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.13,127.0.0.1,cpu03" -force cpu03 >/dev/null
+	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.11,127.0.0.1,node0001" -force node0001 >/dev/null
+	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.12,127.0.0.1,node0002" -force node0002 >/dev/null
+	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.13,127.0.0.1,node0003" -force node0003 >/dev/null
 	"${HOST_DRAGON}" ca sign-client -dir "${PKI_DIR}" -force admin >/dev/null
 
 	echo "==> Generating ephemeral age identity & SOPS v3 encrypted secret fixture..."
@@ -120,9 +120,9 @@ EOF
 	# Assemble per-VM upload bundles.
 	for spec in \
 		"keeper01:linux-amd64:keeper" \
-		"cpu01:linux-amd64:cpu" \
-		"cpu02:openbsd-amd64:cpu" \
-		"cpu03:linux-arm64:cpu"
+		"node0001:linux-amd64:node" \
+		"node0002:openbsd-amd64:node" \
+		"node0003:linux-arm64:node"
 	do
 		old_ifs="$IFS"
 		IFS=':'
@@ -165,9 +165,9 @@ EOF
 			cp "${PKI_DIR}/${vm}.crt" "${pdir}/pki/node.crt"
 			cp "${PKI_DIR}/${vm}.key" "${pdir}/pki/node.key"
 			if [ "${arch_dir}" = "openbsd-amd64" ]; then
-				cp "${REPO_DIR}/etc/rc.d/dragon_cpu" "${pdir}/service/dragon_cpu"
+				cp "${REPO_DIR}/etc/rc.d/dragon_node" "${pdir}/service/dragon_node"
 			else
-				cp "${REPO_DIR}/etc/systemd/dragon-cpu.service" "${pdir}/service/dragon-cpu.service"
+				cp "${REPO_DIR}/etc/systemd/dragon-node.service" "${pdir}/service/dragon-node.service"
 			fi
 		fi
 	done
@@ -189,7 +189,7 @@ vm_root() {
 	shift
 	script="$*"
 	escaped="$(printf '%s\n' "${script}" | sed "s/'/'\\\\''/g")"
-	if [ "${vm}" = "cpu02" ]; then
+	if [ "${vm}" = "node0002" ]; then
 		"${GORGON_BIN}" ssh "${vm}" -c "doas sh -ceu '${escaped}
 '" </dev/null
 	else
@@ -230,10 +230,10 @@ run_acceptance() {
 			sleep 1
 		done
 		[ "$attempt" -lt 20 ]
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/cpu01/status | grep -q "os=linux arch=amd64.*epoch=1 keeper=keeper01"
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/cpu02/status | grep -q "os=openbsd arch=amd64.*epoch=1 keeper=keeper01"
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/cpu03/status | grep -q "os=linux arch=arm64.*epoch=1 keeper=keeper01"
-		/usr/local/sbin/dragon stat -addr 127.0.0.1:5640 /status /nodes/cpu02/status >/dev/null
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0001/status | grep -q "os=linux arch=amd64.*epoch=1 keeper=keeper01"
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0002/status | grep -q "os=openbsd arch=amd64.*epoch=1 keeper=keeper01"
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0003/status | grep -q "os=linux arch=arm64.*epoch=1 keeper=keeper01"
+		/usr/local/sbin/dragon stat -addr 127.0.0.1:5640 /status /nodes/node0002/status >/dev/null
 	'
 	echo "  Fleet mTLS 9P2000 attach & epoch=1 claim across Linux amd64, OpenBSD 8.0, and Linux arm64: OK"
 
@@ -247,7 +247,7 @@ root = ${STORE_LINUX_AMD64}
 exec = "/bin/workload fail -code 42 -msg calibration-sensor-fault"
 os = linux
 arch = amd64
-spread = pin:cpu01
+spread = pin:node0001
 restart = never
 ready = delay:500ms
 EOF
@@ -258,20 +258,20 @@ EOF
 		err_txt="$(cat /tmp/badcal.err)"
 		rm -f /tmp/badcal.err
 		printf "  expected Rerror: %s\n" "$err_txt"
-		printf "%s\n" "$err_txt" | grep -q "cpu01/"
+		printf "%s\n" "$err_txt" | grep -q "node0001/"
 		printf "%s\n" "$err_txt" | grep -q "exited 42"
 		printf "%s\n" "$err_txt" | grep -q "calibration-sensor-fault"
 		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /jobs/badcal/ctl stop
 	'
 
 	echo "==> [3/9] Verifying 1 MiB pipelined /store pull, factotum SOPS/age secrets, OpenBSD chroot & Linux cgroupsv2..."
-	# cpu01 pulled STORE_LINUX_AMD64 during [2/9]; cpu02 and cpu03 must still have empty local stores.
-	vm_root cpu01 '
+	# node0001 pulled STORE_LINUX_AMD64 during [2/9]; node0002 and node0003 must still have empty local stores.
+	vm_root node0001 '
 		[ "$(/usr/local/sbin/dragon store ls -store-dir /var/dragon/store | wc -l | tr -d " ")" -eq 1 ]
 		/usr/local/sbin/dragon store verify -q -store-dir /var/dragon/store
 	'
-	vm_root cpu02 'test -z "$(ls -A /var/dragon/store)"'
-	vm_root cpu03 'test -z "$(ls -A /var/dragon/store)"'
+	vm_root node0002 'test -z "$(ls -A /var/dragon/store)"'
+	vm_root node0003 'test -z "$(ls -A /var/dragon/store)"'
 
 	vm_root keeper01 "FD3_WANT='${FD3_SHA256}'; MEM_WANT='${MEM_SHA256}'"';
 		. /etc/dragon/store-hashes.env
@@ -282,7 +282,7 @@ root = ${STORE_OPENBSD_AMD64}
 exec = "/bin/workload serve -listen /svc/listen/echo -tag obsd-provider -fd3 -mem-secret /run/secrets/token -check-loopback -expect-uid 32767 -expect-gid 32767"
 os = openbsd
 arch = amd64
-spread = pin:cpu02
+spread = pin:node0002
 uid = 32767
 gid = 32767
 mem_max = 128M
@@ -302,7 +302,7 @@ root = ${STORE_LINUX_AMD64}
 exec = "/bin/workload serve -listen /svc/listen/hpc -tag rocky-hpc -fd3 -mem-secret /run/secrets/token -check-loopback -expect-uid 65534 -expect-gid 65534"
 os = linux
 arch = amd64
-spread = pin:cpu01
+spread = pin:node0001
 uid = 65534
 gid = 65534
 mem_max = 128M
@@ -354,13 +354,13 @@ EOF
 		printf "%s\n" "$hpc_out" | grep -q "fd3_sha256=${FD3_WANT} mem_kind=file mem_sha256=${MEM_WANT} cpus=0 mems=0"
 	'
 
-	vm_root cpu01 '
+	vm_root node0001 '
 		/usr/local/sbin/dragon store verify -q -store-dir /var/dragon/store
 		test ! -e /etc/dragon/pki/age.key
 		grep -qx "134217728" /sys/fs/cgroup/dragon/*/memory.max
 		grep -qx "0" /sys/fs/cgroup/dragon/*/cpuset.cpus
 	'
-	vm_root cpu02 '
+	vm_root node0002 '
 		[ "$(/usr/local/sbin/dragon store ls -store-dir /var/dragon/store | wc -l | tr -d " ")" -eq 1 ]
 		/usr/local/sbin/dragon store verify -q -store-dir /var/dragon/store
 		test ! -e /etc/dragon/pki/age.key
@@ -369,11 +369,11 @@ EOF
 	echo "==> [4/9] Verifying cross-OS & cross-arch /svc L4 byte-stream splicing (with half-close EOF)..."
 	vm_root keeper01 '
 		. /etc/dragon/store-hashes.env
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /svc/echo | grep -q "echo -> cpu02:"
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /svc/echo | grep -q "echo -> node0002:"
 
 		# Interactive batch call on Rocky Linux amd64 (CLONE_NEWNET isolated) -> OpenBSD 8.0 provider
-		id1="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/cpu01/proc/clone | tr -d " \n")"
-		cat <<EOF | /usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu01/proc/${id1}/spec" -
+		id1="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0001/proc/clone | tr -d " \n")"
+		cat <<EOF | /usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0001/proc/${id1}/spec" -
 name = call-amd64
 root = ${STORE_LINUX_AMD64}
 exec = "/bin/workload call -connect /svc/echo -msg from-rocky-amd64 -halfclose=true -timeout 10s"
@@ -382,16 +382,16 @@ gid = 65534
 consume = echo:unix:/svc/echo
 restart = never
 EOF
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu01/proc/${id1}/ctl" start
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/cpu01/proc/${id1}/wait" | grep -qx "${id1} 0 exited"
-		reply1="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/cpu01/proc/${id1}/stdout")"
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu01/proc/${id1}/ctl" purge
-		printf "  cpu01 (linux/amd64) -> cpu02 (openbsd/amd64): %s\n" "$reply1"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0001/proc/${id1}/ctl" start
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/node0001/proc/${id1}/wait" | grep -qx "${id1} 0 exited"
+		reply1="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/node0001/proc/${id1}/stdout")"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0001/proc/${id1}/ctl" purge
+		printf "  node0001 (linux/amd64) -> node0002 (openbsd/amd64): %s\n" "$reply1"
 		printf "%s\n" "$reply1" | grep -q "reply=from-rocky-amd64 os=openbsd/amd64 uid=32767:32767.*tag=obsd-provider eof=true"
 
-		# Interactive batch call on Debian arm64 UEFI (triggers 1 MiB pipelined /store pull on cpu03) -> OpenBSD 8.0 provider
-		id2="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/cpu03/proc/clone | tr -d " \n")"
-		cat <<EOF | /usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id2}/spec" -
+		# Interactive batch call on Debian arm64 UEFI (triggers 1 MiB pipelined /store pull on node0003) -> OpenBSD 8.0 provider
+		id2="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0003/proc/clone | tr -d " \n")"
+		cat <<EOF | /usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id2}/spec" -
 name = call-arm64
 root = ${STORE_LINUX_ARM64}
 exec = "/bin/workload call -connect /svc/echo -msg from-debian-arm64 -halfclose=true -timeout 10s"
@@ -400,37 +400,37 @@ gid = 65534
 consume = echo:unix:/svc/echo
 restart = never
 EOF
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id2}/ctl" start
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id2}/wait" | grep -qx "${id2} 0 exited"
-		reply2="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id2}/stdout")"
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id2}/ctl" purge
-		printf "  cpu03 (linux/arm64) -> cpu02 (openbsd/amd64): %s\n" "$reply2"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id2}/ctl" start
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id2}/wait" | grep -qx "${id2} 0 exited"
+		reply2="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id2}/stdout")"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id2}/ctl" purge
+		printf "  node0003 (linux/arm64) -> node0002 (openbsd/amd64): %s\n" "$reply2"
 		printf "%s\n" "$reply2" | grep -q "reply=from-debian-arm64 os=openbsd/amd64 uid=32767:32767.*tag=obsd-provider eof=true"
 	'
-	vm_root cpu03 '
+	vm_root node0003 '
 		[ "$(/usr/local/sbin/dragon store ls -store-dir /var/dragon/store | wc -l | tr -d " ")" -eq 1 ]
 		/usr/local/sbin/dragon store verify -q -store-dir /var/dragon/store
 		test ! -e /etc/dragon/pki/age.key
 	'
 
-	echo "==> [5/9] Verifying hitless dragon cpu daemon restarts & shim re-adoption (systemd & OpenBSD rc.d)..."
+	echo "==> [5/9] Verifying hitless dragon node daemon restarts & shim re-adoption (systemd & OpenBSD rc.d)..."
 	PID_LINUX_BEFORE="$(vm_root keeper01 '/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /jobs/hpclinux/0/status' | tr ' ' '\n' | awk -F= '$1=="pid"{print $2}')"
 	PID_OBSD_BEFORE="$(vm_root keeper01 '/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /jobs/echobsd/0/status' | tr ' ' '\n' | awk -F= '$1=="pid"{print $2}')"
-	vm_root cpu01 'systemctl restart dragon-cpu'
-	vm_root cpu02 'rcctl restart dragon_cpu'
+	vm_root node0001 'systemctl restart dragon-node'
+	vm_root node0002 'rcctl restart dragon_node'
 	sleep 3
 	vm_root keeper01 '/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /ctl reconcile'
 	PID_LINUX_AFTER="$(vm_root keeper01 '/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /jobs/hpclinux/0/status' | tr ' ' '\n' | awk -F= '$1=="pid"{print $2}')"
 	PID_OBSD_AFTER="$(vm_root keeper01 '/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /jobs/echobsd/0/status' | tr ' ' '\n' | awk -F= '$1=="pid"{print $2}')"
 	if [ -z "${PID_LINUX_BEFORE}" ] || [ "${PID_LINUX_BEFORE}" != "${PID_LINUX_AFTER}" ]; then
-		echo "ERROR: Linux workload PID changed across dragon-cpu restart (${PID_LINUX_BEFORE} -> ${PID_LINUX_AFTER})" >&2
+		echo "ERROR: Linux workload PID changed across dragon-node restart (${PID_LINUX_BEFORE} -> ${PID_LINUX_AFTER})" >&2
 		exit 1
 	fi
 	if [ -z "${PID_OBSD_BEFORE}" ] || [ "${PID_OBSD_BEFORE}" != "${PID_OBSD_AFTER}" ]; then
-		echo "ERROR: OpenBSD workload PID changed across dragon_cpu restart (${PID_OBSD_BEFORE} -> ${PID_OBSD_AFTER})" >&2
+		echo "ERROR: OpenBSD workload PID changed across dragon_node restart (${PID_OBSD_BEFORE} -> ${PID_OBSD_AFTER})" >&2
 		exit 1
 	fi
-	echo "  Hitless shim survival verified (cpu01 pid=${PID_LINUX_AFTER}, cpu02 pid=${PID_OBSD_AFTER})"
+	echo "  Hitless shim survival verified (node0001 pid=${PID_LINUX_AFTER}, node0002 pid=${PID_OBSD_AFTER})"
 
 	echo "==> [6/9] Verifying Doorway 2 VFS mounts (Linux v9fs / UNIX gateway & OpenBSD UNIX gateway)..."
 	vm_root keeper01 '
@@ -447,7 +447,7 @@ EOF
 				sleep 1
 			done
 			grep -q "keeper=keeper01" /mnt/dragon/status
-			grep -q "os=openbsd" /mnt/dragon/nodes/cpu02/status
+			grep -q "os=openbsd" /mnt/dragon/nodes/node0002/status
 			/usr/local/sbin/dragon mount -u /mnt/dragon
 			wait "$mpid" 2>/dev/null || true
 			echo "  keeper01 Linux kernel v9fs mount/unmount: OK"
@@ -471,7 +471,7 @@ EOF
 		wait "$upid" 2>/dev/null || true
 		echo "  keeper01 Linux UNIX 9P2000 gateway mount/unmount: OK"
 	'
-	vm_root cpu02 '
+	vm_root node0002 '
 		rm -f /tmp/dragon-obsd.sock
 		/usr/local/sbin/dragon mount -backend unix -addr 10.241.20.10:5640 /tmp/dragon-obsd.sock >/tmp/obsd-mount.log 2>&1 &
 		upid=$!
@@ -487,7 +487,7 @@ EOF
 		/usr/local/sbin/dragon mount -u /tmp/dragon-obsd.sock
 		kill "$upid" 2>/dev/null || true
 		wait "$upid" 2>/dev/null || true
-		echo "  cpu02 OpenBSD UNIX 9P2000 gateway mount/unmount: OK"
+		echo "  node0002 OpenBSD UNIX 9P2000 gateway mount/unmount: OK"
 	'
 
 	echo "==> [7/9] Verifying L2 TCP :5640 partition failover (gorgon chaos), drain/undrain, & QMP snapshot recovery..."
@@ -500,18 +500,18 @@ root = ${STORE_LINUX_AMD64}
 exec = "/bin/workload serve -listen /svc/listen/echo -tag rocky-provider"
 os = linux
 arch = amd64
-spread = pin:cpu01
+spread = pin:node0001
 uid = 65534
 gid = 65534
 publish = echo:unix:/svc/listen/echo
 ready = "unix:/svc/listen/echo 10s"
 EOF
 		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /jobs/echolinux/ctl apply
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /svc/echo | grep -q "cpu01:"
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /svc/echo | grep -q "cpu02:"
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /svc/echo | grep -q "node0001:"
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /svc/echo | grep -q "node0002:"
 	'
 
-	"${GORGON_BIN}" chaos set --network dragon-lan --vm cpu02 --drop-tcp 5640
+	"${GORGON_BIN}" chaos set --network dragon-lan --vm node0002 --drop-tcp 5640
 	vm_root keeper01 '
 		. /etc/dragon/store-hashes.env
 		attempt=0
@@ -529,9 +529,9 @@ EOF
 		[ "$attempt" -lt 20 ]
 		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /ctl reconcile || true
 
-		# Consumer on arm64 cpu03 transparently fails over /svc/echo to cpu01 while cpu02 :5640 is blackholed
-		id3="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/cpu03/proc/clone | tr -d " \n")"
-		cat <<EOF | /usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id3}/spec" -
+		# Consumer on arm64 node0003 transparently fails over /svc/echo to node0001 while node0002 :5640 is blackholed
+		id3="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0003/proc/clone | tr -d " \n")"
+		cat <<EOF | /usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id3}/spec" -
 name = call-failover
 root = ${STORE_LINUX_ARM64}
 exec = "/bin/workload call -connect /svc/echo -msg failover-check -halfclose=true -timeout 10s"
@@ -540,10 +540,10 @@ gid = 65534
 consume = echo:unix:/svc/echo
 restart = never
 EOF
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id3}/ctl" start
-		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id3}/wait" | grep -qx "${id3} 0 exited"
-		f_reply="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id3}/stdout")"
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/cpu03/proc/${id3}/ctl" purge
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id3}/ctl" start
+		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id3}/wait" | grep -qx "${id3} 0 exited"
+		f_reply="$(/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id3}/stdout")"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 "/nodes/node0003/proc/${id3}/ctl" purge
 		printf "  partition failover reply: %s\n" "$f_reply"
 		printf "%s\n" "$f_reply" | grep -q "reply=failover-check os=linux/amd64.*tag=rocky-provider eof=true"
 	'
@@ -562,15 +562,15 @@ EOF
 			sleep 1
 		done
 		[ "$attempt" -lt 20 ]
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /ctl "drain cpu03"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /ctl "drain node0003"
 		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /status | grep -q "nodes_drained=1"
-		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /ctl "undrain cpu03"
+		/usr/local/sbin/dragon write -addr 127.0.0.1:5640 /ctl "undrain node0003"
 		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /status | grep -q "nodes_drained=0"
 	'
 
-	"${GORGON_BIN}" snapshot push cpu02
-	vm_root cpu02 'pkill -9 workload || true'
-	"${GORGON_BIN}" snapshot pop cpu02
+	"${GORGON_BIN}" snapshot push node0002
+	vm_root node0002 'pkill -9 workload || true'
+	"${GORGON_BIN}" snapshot pop node0002
 	vm_root keeper01 "SNAP_PID='${PID_OBSD_AFTER}'"';
 		attempt=0
 		while [ "$attempt" -lt 15 ]; do
@@ -602,7 +602,7 @@ EOF
 			-secrets-dir /etc/dragon/jobs \
 			-age-key /etc/dragon/pki/age.key \
 			-store-dir /var/dragon/store \
-			-nodes "cpu01=10.241.20.11:5640,cpu02=10.241.20.12:5640,cpu03=10.241.20.13:5640" \
+			-nodes "node0001=10.241.20.11:5640,node0002=10.241.20.12:5640,node0003=10.241.20.13:5640" \
 			-reconcile-interval 1s >/tmp/keeper02.log 2>&1 &
 		k2pid=$!
 

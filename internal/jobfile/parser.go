@@ -570,8 +570,8 @@ func parseCSVTokens(val string) ([]string, error) {
 
 func parseSpread(val string) (SpreadSpec, error) {
 	switch val {
-	case "host":
-		return SpreadSpec{Mode: SpreadHost}, nil
+	case "node", "host":
+		return SpreadSpec{Mode: SpreadNode}, nil
 	case "any":
 		return SpreadSpec{Mode: SpreadAny}, nil
 	}
@@ -581,7 +581,7 @@ func parseSpread(val string) (SpreadSpec, error) {
 		}
 		return SpreadSpec{Mode: SpreadPin, Node: node}, nil
 	}
-	return SpreadSpec{}, fmt.Errorf("invalid spread %q (want host, any, or pin:<nodename>)", val)
+	return SpreadSpec{}, fmt.Errorf("invalid spread %q (want node, any, or pin:<nodename>)", val)
 }
 
 func parseBindMount(val string, readOnly bool) (BindMount, error) {

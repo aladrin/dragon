@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -ne 3 ]; then
-	echo "usage: $0 <keeper|cpu> <node-id> <node-ip>" >&2
+	echo "usage: $0 <keeper|node> <node-id> <node-ip>" >&2
 	exit 2
 fi
 
@@ -28,9 +28,9 @@ ensure_host_entry() {
 }
 
 ensure_host_entry "10.241.20.10" "keeper01"
-ensure_host_entry "10.241.20.11" "cpu01"
-ensure_host_entry "10.241.20.12" "cpu02"
-ensure_host_entry "10.241.20.13" "cpu03"
+ensure_host_entry "10.241.20.11" "node0001"
+ensure_host_entry "10.241.20.12" "node0002"
+ensure_host_entry "10.241.20.13" "node0003"
 
 install -d -m 0755 /usr/local/sbin /usr/local/bin
 install -m 0755 "${STAGE_ROOT}/dragon" /usr/local/sbin/dragon
@@ -56,11 +56,11 @@ else
 fi
 
 case "${ROLE}" in
-	cpu)
+	node)
 		install -m 0644 "${STAGE_ROOT}/pki/node.crt" /etc/dragon/pki/node.crt
 		install -m 0600 "${STAGE_ROOT}/pki/node.key" /etc/dragon/pki/node.key
 
-		cat > /etc/dragon/cpu.conf <<EOF
+		cat > /etc/dragon/node.conf <<EOF
 listen       = 0.0.0.0:5640
 node         = ${NODE_ID}
 ca           = /etc/dragon/pki/ca.crt
@@ -73,7 +73,7 @@ cgroup_root  = /sys/fs/cgroup/dragon
 sandbox_mode = strict
 stager       = ffs2
 EOF
-		chmod 0600 /etc/dragon/cpu.conf
+		chmod 0600 /etc/dragon/node.conf
 		;;
 
 	keeper)
@@ -96,9 +96,9 @@ secrets_dir        = /etc/dragon/jobs
 age_key            = /etc/dragon/pki/age.key
 store_dir          = /var/dragon/store
 reconcile_interval = 2s
-node               = cpu01=10.241.20.11:5640
-node               = cpu02=10.241.20.12:5640
-node               = cpu03=10.241.20.13:5640
+node               = node0001=10.241.20.11:5640
+node               = node0002=10.241.20.12:5640
+node               = node0003=10.241.20.13:5640
 EOF
 		chmod 0600 /etc/dragon/keeper.conf
 

@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/aladrin/dragon"
-	"github.com/aladrin/dragon/internal/cpu"
+	"github.com/aladrin/dragon/internal/node"
 	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/sandbox"
 	"github.com/aladrin/dragon/internal/shim"
@@ -102,8 +102,14 @@ func TestCLIDispatch(t *testing.T) {
 	if code := run([]string{"help"}, &out, &errOut); code != 0 {
 		t.Fatalf("help exit = %d, want 0", code)
 	}
-	if !strings.Contains(out.String(), "dragon keeper") {
+	if !strings.Contains(out.String(), "dragon node") || !strings.Contains(out.String(), "dragon keeper") {
 		t.Fatalf("help output missing expected usage text: %q", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"node", "-h"}, &out, &errOut); code != 0 {
+		t.Fatalf("node -h exit = %d, want 0", code)
 	}
 
 	out.Reset()
@@ -272,10 +278,10 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		t.Fatalf("dragon store verify failed (%d): %s", code, packErr.String())
 	}
 
-	// 1. Provision Ed25519 Root CA, cpu01 node cert, and op01 operator cert via `dragon ca`.
+	// 1. Provision Ed25519 Root CA, node0001 node cert, and op01 operator cert via `dragon ca`.
 	for _, argv := range [][]string{
 		{"ca", "init", "-dir", pkiDir, "-cn", "dragon-e2e-ca"},
-		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "cpu01"},
+		{"ca", "sign-node", "-dir", pkiDir, "-hosts", "127.0.0.1,localhost", "node0001"},
 		{"ca", "sign-client", "-dir", pkiDir, "op01"},
 	} {
 		var out, errOut bytes.Buffer
@@ -285,17 +291,17 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	}
 
 	caCert := filepath.Join(pkiDir, "ca.crt")
-	nodeCert := filepath.Join(pkiDir, "cpu01.crt")
-	nodeKey := filepath.Join(pkiDir, "cpu01.key")
+	nodeCert := filepath.Join(pkiDir, "node0001.crt")
+	nodeKey := filepath.Join(pkiDir, "node0001.key")
 	opCert := filepath.Join(pkiDir, "op01.crt")
 	opKey := filepath.Join(pkiDir, "op01.key")
 
-	// 2. Write cpu.conf and provide a helper to launch/stop `dragon cpu`.
-	confPath := filepath.Join(pkiDir, "cpu.conf")
+	// 2. Write node.conf and provide a helper to launch/stop `dragon node`.
+	confPath := filepath.Join(pkiDir, "node.conf")
 	confBody := strings.Join([]string{
-		"# dragon cpu test config",
+		"# dragon node test config",
 		"listen = 127.0.0.1:0",
-		"node = cpu01",
+		"node = node0001",
 		"ca = " + caCert,
 		"cert = " + nodeCert,
 		"key = " + nodeKey,
@@ -306,30 +312,30 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		"",
 	}, "\n")
 	if err := os.WriteFile(confPath, []byte(confBody), 0o600); err != nil {
-		t.Fatalf("write cpu.conf: %v", err)
+		t.Fatalf("write node.conf: %v", err)
 	}
 
-	startCPU := func() (addr, readyLine string, stopFn func()) {
+	startNode := func() (addr, readyLine string, stopFn func()) {
 		t.Helper()
-		cpuCtx, cpuCancel := context.WithCancel(context.Background())
-		cpuOut := newSyncBuffer()
-		cpuErr := newSyncBuffer()
-		cpuDone := make(chan int, 1)
+		nodeCtx, nodeCancel := context.WithCancel(context.Background())
+		nodeOut := newSyncBuffer()
+		nodeErr := newSyncBuffer()
+		nodeDone := make(chan int, 1)
 		go func() {
-			cpuDone <- runContext(cpuCtx, []string{"cpu", "-config", confPath}, nil, cpuOut, cpuErr)
+			nodeDone <- runContext(nodeCtx, []string{"node", "-config", confPath}, nil, nodeOut, nodeErr)
 		}()
 		stop := func() {
-			cpuCancel()
+			nodeCancel()
 			select {
-			case code := <-cpuDone:
+			case code := <-nodeDone:
 				if code != 0 {
-					t.Fatalf("dragon cpu exit = %d, stderr = %s", code, cpuErr.String())
+					t.Fatalf("dragon node exit = %d, stderr = %s", code, nodeErr.String())
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatal("timed out waiting for dragon cpu shutdown")
+				t.Fatal("timed out waiting for dragon node shutdown")
 			}
 		}
-		line := cpuOut.waitContains(t, "state=ready", 3*time.Second)
+		line := nodeOut.waitContains(t, "state=ready", 3*time.Second)
 		for _, field := range strings.Fields(line) {
 			if v, ok := strings.CutPrefix(field, "addr="); ok {
 				addr = v
@@ -338,16 +344,16 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		}
 		if addr == "" {
 			stop()
-			t.Fatalf("failed to extract addr= from cpu readiness banner %q", line)
+			t.Fatalf("failed to extract addr= from node readiness banner %q", line)
 		}
 		return addr, line, stop
 	}
 
-	addr, _, stopCPU1 := startCPU()
-	cpu1Stopped := false
+	addr, _, stopNode1 := startNode()
+	node1Stopped := false
 	defer func() {
-		if !cpu1Stopped {
-			stopCPU1()
+		if !node1Stopped {
+			stopNode1()
 		}
 		if leftover, derr := shim.Discover(context.Background(), procDir); derr == nil {
 			for _, cli := range leftover {
@@ -374,7 +380,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	mntErr := newSyncBuffer()
 	mntDone := make(chan int, 1)
 	mntArgv := append([]string{"mount"}, cliFlags(addr)...)
-	mntArgv = append(mntArgv, "-backend", "unix", mountSock)
+	mntArgv = append([]string(nil), append(mntArgv, "-backend", "unix", mountSock)...)
 	go func() {
 		mntDone <- runContext(mntCtx, mntArgv, nil, mntOut, mntErr)
 	}()
@@ -393,7 +399,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	}
 	mntStBytes, err := uCli.ReadFile(context.Background(), "/status")
 	_ = uCli.Close()
-	if err != nil || !strings.Contains(string(mntStBytes), "node=cpu01") {
+	if err != nil || !strings.Contains(string(mntStBytes), "node=node0001") {
 		mntCancel()
 		t.Fatalf("mountSock ReadFile(/status) = (%q, %v)", string(mntStBytes), err)
 	}
@@ -426,8 +432,8 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("dragon cat /status failed (%d): %s", code, errStr)
 	}
-	nodeSt, err := cpu.ParseNodeStatus(out)
-	if err != nil || nodeSt.Node != "cpu01" || nodeSt.Epoch != 0 || nodeSt.Keeper != "none" || nodeSt.Procs != 0 {
+	nodeSt, err := node.ParseNodeStatus(out)
+	if err != nil || nodeSt.Node != "node0001" || nodeSt.CPUs <= 0 || nodeSt.Epoch != 0 || nodeSt.Keeper != "none" || nodeSt.Procs != 0 {
 		t.Fatalf("ParseNodeStatus(%q) = (%+v, %v)", out, nodeSt, err)
 	}
 
@@ -458,15 +464,15 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 		tailDone <- runContext(tailCtx, tailArgv, nil, tailOut, tailErr)
 	}()
 
-	tailOut.waitContains(t, "event=boot node=cpu01", 3*time.Second)
-	tailOut.waitContains(t, "event=claim node=cpu01 epoch=1 keeper=keeper01 peer=op01", 3*time.Second)
+	tailOut.waitContains(t, "event=boot node=node0001", 3*time.Second)
+	tailOut.waitContains(t, "event=claim node=node0001 epoch=1 keeper=keeper01 peer=op01", 3*time.Second)
 
 	code, _, errStr = execCLIAt(addr, "write", "claim 2 keeper02\n", "/ctl", "-")
 	if code != 0 {
 		tailCancel()
 		t.Fatalf("dragon write stdin claim 2 failed (%d): %s", code, errStr)
 	}
-	tailOut.waitContains(t, "event=claim node=cpu01 epoch=2 keeper=keeper02 peer=op01", 3*time.Second)
+	tailOut.waitContains(t, "event=claim node=node0001 epoch=2 keeper=keeper02 peer=op01", 3*time.Second)
 
 	tailCancel()
 	select {
@@ -541,19 +547,19 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	}
 	origPID := procSt.PID
 
-	// 9. Hitless `dragon cpu` restart: stop CPU daemon #1, verify workload PID stays alive,
-	//    start CPU daemon #2, and confirm /proc/1 and /svc/cliapp are re-adopted with identical PID.
-	stopCPU1()
-	cpu1Stopped = true
+	// 9. Hitless `dragon node` restart: stop node daemon #1, verify workload PID stays alive,
+	//    start node daemon #2, and confirm /proc/1 and /svc/cliapp are re-adopted with identical PID.
+	stopNode1()
+	node1Stopped = true
 
 	if err := syscall.Kill(origPID, 0); err != nil {
-		t.Fatalf("workload PID %d died during dragon cpu restart: %v", origPID, err)
+		t.Fatalf("workload PID %d died during dragon node restart: %v", origPID, err)
 	}
 
-	addr2, ready2, stopCPU2 := startCPU()
-	defer stopCPU2()
+	addr2, ready2, stopNode2 := startNode()
+	defer stopNode2()
 	if !strings.Contains(ready2, "adopted=1") {
-		t.Fatalf("second dragon cpu banner missing adopted=1: %q", ready2)
+		t.Fatalf("second dragon node banner missing adopted=1: %q", ready2)
 	}
 
 	code, out, errStr = execCLIAt(addr2, "cat", "", "/svc/cliapp")
@@ -606,7 +612,7 @@ func TestEndToEndCLIOverMTLS(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("post-purge /status failed (%d): %s", code, errStr)
 	}
-	finalNodeSt, err := cpu.ParseNodeStatus(out)
+	finalNodeSt, err := node.ParseNodeStatus(out)
 	if err != nil || finalNodeSt.Procs != 0 {
 		t.Fatalf("post-purge ParseNodeStatus(%q) = (%+v, %v), want Procs=0", out, finalNodeSt, err)
 	}

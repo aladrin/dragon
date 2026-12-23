@@ -1,4 +1,4 @@
-package cpu
+package node
 
 import (
 	"bytes"
@@ -27,7 +27,7 @@ import (
 	"github.com/aladrin/dragon/internal/transport"
 )
 
-const testCPUWorkerArg = "__dragon_cpu_worker__"
+const testNodeWorkerArg = "__dragon_node_worker__"
 
 func TestMain(m *testing.M) {
 	if sandbox.MaybeRunInit() {
@@ -36,13 +36,13 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 2 && os.Args[1] == "shim" {
 		os.Exit(shim.RunDaemon(context.Background(), os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
-	if len(os.Args) >= 2 && os.Args[1] == testCPUWorkerArg {
-		os.Exit(runCPUTestWorker(os.Args[2:]))
+	if len(os.Args) >= 2 && os.Args[1] == testNodeWorkerArg {
+		os.Exit(runNodeTestWorker(os.Args[2:]))
 	}
 	os.Exit(m.Run())
 }
 
-func runCPUTestWorker(args []string) int {
+func runNodeTestWorker(args []string) int {
 	if len(args) == 0 {
 		return 2
 	}
@@ -64,7 +64,7 @@ func runCPUTestWorker(args []string) int {
 		sigCh := make(chan os.Signal, 4)
 		signal.Notify(sigCh, syscall.SIGUSR1, syscall.SIGTERM)
 
-		sockRel := filepath.Join("svc", "listen", "cpu.sock")
+		sockRel := filepath.Join("svc", "listen", "node.sock")
 		_ = os.Remove(sockRel)
 		ln, err := net.Listen("unix", sockRel)
 		if err != nil {
@@ -83,13 +83,13 @@ func runCPUTestWorker(args []string) int {
 			}
 		}()
 
-		fmt.Printf("CPU_BOOT pid=%d fd3=%s mem=%s\n", os.Getpid(), string(fdBytes), string(memBytes))
+		fmt.Printf("NODE_BOOT pid=%d fd3=%s mem=%s\n", os.Getpid(), string(fdBytes), string(memBytes))
 		for sig := range sigCh {
 			switch sig {
 			case syscall.SIGUSR1:
-				fmt.Println("CPU_USR1")
+				fmt.Println("NODE_USR1")
 			case syscall.SIGTERM:
-				fmt.Println("CPU_TERM")
+				fmt.Println("NODE_TERM")
 				return 0
 			}
 		}
@@ -166,7 +166,7 @@ func runCPUTestWorker(args []string) int {
 	}
 }
 
-func setupCPUTestDirs(t *testing.T) (procDir, runDir, storeDir, srcRoot string) {
+func setupNodeTestDirs(t *testing.T) (procDir, runDir, storeDir, srcRoot string) {
 	t.Helper()
 	base, err := os.MkdirTemp("", "drg-u-*")
 	if err != nil {
@@ -254,6 +254,9 @@ func dialNodeP9(t *testing.T, ctx context.Context, node *Node) (*p9.Client, func
 
 func TestHostMetricsAndNodeStatusFencing(t *testing.T) {
 	hm := ReadHostMetrics()
+	if hm.CPUs <= 0 {
+		t.Fatalf("expected positive CPUs, got %d", hm.CPUs)
+	}
 	if hm.Load1 < 0 {
 		t.Fatalf("negative Load1: %f", hm.Load1)
 	}
@@ -261,15 +264,15 @@ func TestHostMetricsAndNodeStatusFencing(t *testing.T) {
 		t.Fatalf("expected non-zero MemTotalMB on linux, got %+v", hm)
 	}
 
-	procDir, runDir, storeDir, _ := setupCPUTestDirs(t)
+	procDir, runDir, storeDir, _ := setupNodeTestDirs(t)
 	node, err := NewNode(Config{
-		NodeID:      "cpu01",
+		NodeID:      "node0001",
 		ProcDir:     procDir,
 		RunDir:      runDir,
 		StoreDir:    storeDir,
 		SandboxMode: sandbox.ModeHost,
 		MetricsFn: func() HostMetrics {
-			return HostMetrics{Load1: 0.42, MemUsedMB: 4096, MemTotalMB: 32768}
+			return HostMetrics{CPUs: 40, Load1: 0.42, MemUsedMB: 4096, MemTotalMB: 32768}
 		},
 	})
 	if err != nil {
@@ -287,11 +290,14 @@ func TestHostMetricsAndNodeStatusFencing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(/status): %v", err)
 	}
+	if !strings.Contains(string(rawStatus), "cpus=40 ") {
+		t.Fatalf("expected cpus=40 in /status %q", string(rawStatus))
+	}
 	st, err := ParseNodeStatus(string(rawStatus))
 	if err != nil {
 		t.Fatalf("ParseNodeStatus(%q): %v", string(rawStatus), err)
 	}
-	if st.Node != "cpu01" || st.OS != runtime.GOOS || st.Arch != runtime.GOARCH ||
+	if st.Node != "node0001" || st.OS != runtime.GOOS || st.Arch != runtime.GOARCH || st.CPUs != 40 ||
 		st.Epoch != 0 || st.Keeper != "none" || st.MemUsedMB != 4096 || st.MemTotalMB != 32768 || st.Procs != 0 {
 		t.Fatalf("unexpected /status: %+v", st)
 	}
@@ -314,10 +320,10 @@ func TestHostMetricsAndNodeStatusFencing(t *testing.T) {
 }
 
 func TestProcCloneTflushAndHitlessAdopt(t *testing.T) {
-	procDir, runDir, storeDir, srcRoot := setupCPUTestDirs(t)
+	procDir, runDir, storeDir, srcRoot := setupNodeTestDirs(t)
 
 	cfg := Config{
-		NodeID:      "cpu01",
+		NodeID:      "node0001",
 		ProcDir:     procDir,
 		RunDir:      runDir,
 		StoreDir:    storeDir,
@@ -352,12 +358,12 @@ func TestProcCloneTflushAndHitlessAdopt(t *testing.T) {
 	specText := strings.Join([]string{
 		"name = svcapp",
 		"root = " + srcRoot,
-		`exec = "/bin/worker ` + testCPUWorkerArg + ` serve"`,
+		`exec = "/bin/worker ` + testNodeWorkerArg + ` serve"`,
 		"mem_max = 128M",
-		"publish = svcapp:unix:/svc/listen/cpu.sock",
+		"publish = svcapp:unix:/svc/listen/node.sock",
 		"secret = secrets/svc.sops.yaml:fd -> fd:3",
 		"secret = secrets/svc.sops.yaml:db -> mem:/run/secrets/db.key",
-		"ready = unix:/svc/listen/cpu.sock 3s",
+		"ready = unix:/svc/listen/node.sock 3s",
 	}, "\n")
 	if _, err := cloneFid.WriteAt(ctx, []byte(specText), 0); err != nil {
 		t.Fatalf("WriteAt(/proc/clone): %v", err)
@@ -424,7 +430,7 @@ func TestProcCloneTflushAndHitlessAdopt(t *testing.T) {
 		t.Fatalf("Open(/proc/1/stdout): %v", err)
 	}
 	firstChunk, err := outFid.ReadChunk(ctx, 0, 4096)
-	if err != nil || !strings.Contains(string(firstChunk), "CPU_BOOT") {
+	if err != nil || !strings.Contains(string(firstChunk), "NODE_BOOT") {
 		t.Fatalf("initial stdout ReadChunk = (%q, %v)", string(firstChunk), err)
 	}
 
@@ -454,7 +460,7 @@ func TestProcCloneTflushAndHitlessAdopt(t *testing.T) {
 		t.Fatalf("signal USR1: %v", err)
 	}
 	usrChunk, err := outFid.ReadChunk(ctx, 0, 4096)
-	if err != nil || !strings.Contains(string(usrChunk), "CPU_USR1\n") {
+	if err != nil || !strings.Contains(string(usrChunk), "NODE_USR1\n") {
 		t.Fatalf("post-Tflush stdout ReadChunk = (%q, %v)", string(usrChunk), err)
 	}
 	_ = outFid.Clunk(ctx)
@@ -521,9 +527,9 @@ func TestProcCloneTflushAndHitlessAdopt(t *testing.T) {
 		t.Fatalf("ReadFile(/proc/1/stdout): %v", err)
 	}
 	for _, want := range []string{
-		fmt.Sprintf("CPU_BOOT pid=%d fd3=fd3-val mem=mem-val\n", origPID),
-		"CPU_USR1\n",
-		"CPU_TERM\n",
+		fmt.Sprintf("NODE_BOOT pid=%d fd3=fd3-val mem=mem-val\n", origPID),
+		"NODE_USR1\n",
+		"NODE_TERM\n",
 	} {
 		if !strings.Contains(string(fullOut), want) {
 			t.Fatalf("replayed /proc/1/stdout missing %q:\n%s", want, string(fullOut))
@@ -571,8 +577,8 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 		return sTLS, cTLS
 	}
 
-	srvTLS1, cliTLS1 := makeNodeTLS("cpu01")
-	srvTLS2, cliTLS2 := makeNodeTLS("cpu02")
+	srvTLS1, cliTLS1 := makeNodeTLS("node0001")
+	srvTLS2, cliTLS2 := makeNodeTLS("node0002")
 
 	opCert := filepath.Join(pkiDir, "op01.crt")
 	opKey := filepath.Join(pkiDir, "op01.key")
@@ -590,8 +596,8 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 		t.Fatalf("LoadClientTLS(op01): %v", err)
 	}
 
-	proc1, run1, store1, _ := setupCPUTestDirs(t)
-	proc2, run2, store2, _ := setupCPUTestDirs(t)
+	proc1, run1, store1, _ := setupNodeTestDirs(t)
+	proc2, run2, store2, _ := setupNodeTestDirs(t)
 
 	// Build a real self-contained artifact directory containing the compiled test executable
 	// (copied so /store/<sha256> contains an actual regular executable + relative symlink).
@@ -616,7 +622,7 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 	if err := os.Symlink("worker.bin", filepath.Join(artSrc, "bin", "worker")); err != nil {
 		t.Fatalf("Symlink worker: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(artSrc, "etc", "banner.txt"), []byte("FROM-CPU02-STORE\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(artSrc, "etc", "banner.txt"), []byte("FROM-NODE0002-STORE\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile banner.txt: %v", err)
 	}
 
@@ -624,7 +630,7 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 	defer cancel()
 
 	node2, err := NewNode(Config{
-		NodeID:      "cpu02",
+		NodeID:      "node0002",
 		ProcDir:     proc2,
 		RunDir:      run2,
 		StoreDir:    store2,
@@ -632,18 +638,18 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 		ClientTLS:   cliTLS2,
 	})
 	if err != nil {
-		t.Fatalf("NewNode(cpu02): %v", err)
+		t.Fatalf("NewNode(node0002): %v", err)
 	}
 	defer func() { _ = node2.Close() }()
 
-	// Pack artifact ONLY into cpu02's store; cpu01 starts with an empty store!
+	// Pack artifact ONLY into node0002's store; node0001 starts with an empty store!
 	hash, err := node2.Store().Pack(ctx, artSrc)
 	if err != nil {
 		t.Fatalf("node2.Store.Pack: %v", err)
 	}
 
 	node1, err := NewNode(Config{
-		NodeID:      "cpu01",
+		NodeID:      "node0001",
 		ProcDir:     proc1,
 		RunDir:      run1,
 		StoreDir:    store1,
@@ -651,12 +657,12 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 		ClientTLS:   cliTLS1,
 	})
 	if err != nil {
-		t.Fatalf("NewNode(cpu01): %v", err)
+		t.Fatalf("NewNode(node0001): %v", err)
 	}
 	defer func() { _ = node1.Close() }()
 
 	if node1.Store().Has(hash) {
-		t.Fatal("cpu01 store must start empty before pull-on-miss")
+		t.Fatal("node0001 store must start empty before pull-on-miss")
 	}
 
 	startMTLSNode := func(n *Node, srvTLS *tls.Config) (string, func()) {
@@ -692,94 +698,94 @@ func TestTwoNodeStorePullOnMissAndCrossNodeSVCSplice(t *testing.T) {
 	addr1, stop1 := startMTLSNode(node1, srvTLS1)
 	defer stop1()
 
-	p9CPU2, _, err := transport.Dial9P(ctx, addr2, opTLS, p9.ClientConfig{})
+	p9Node2, _, err := transport.Dial9P(ctx, addr2, opTLS, p9.ClientConfig{})
 	if err != nil {
-		t.Fatalf("Dial9P(cpu02): %v", err)
+		t.Fatalf("Dial9P(node0002): %v", err)
 	}
-	defer func() { _ = p9CPU2.Close() }()
+	defer func() { _ = p9Node2.Close() }()
 
-	p9CPU1, _, err := transport.Dial9P(ctx, addr1, opTLS, p9.ClientConfig{})
+	p9Node1, _, err := transport.Dial9P(ctx, addr1, opTLS, p9.ClientConfig{})
 	if err != nil {
-		t.Fatalf("Dial9P(cpu01): %v", err)
+		t.Fatalf("Dial9P(node0001): %v", err)
 	}
-	defer func() { _ = p9CPU1.Close() }()
+	defer func() { _ = p9Node1.Close() }()
 
-	// 1. Start echo.v1 provider on cpu02 from /store/<hash>.
-	if _, err := p9CPU2.ReadFile(ctx, "/proc/clone"); err != nil {
-		t.Fatalf("cpu02 /proc/clone: %v", err)
+	// 1. Start echo.v1 provider on node0002 from /store/<hash>.
+	if _, err := p9Node2.ReadFile(ctx, "/proc/clone"); err != nil {
+		t.Fatalf("node0002 /proc/clone: %v", err)
 	}
 	providerSpec := strings.Join([]string{
 		"name = echo-provider",
 		"root = /store/" + hash,
-		`exec = "/bin/worker ` + testCPUWorkerArg + ` svc-provider"`,
+		`exec = "/bin/worker ` + testNodeWorkerArg + ` svc-provider"`,
 		"publish = echo.v1:unix:/svc/listen/echo.sock",
 		"ready = unix:/svc/listen/echo.sock 4s",
 	}, "\n")
-	if err := p9CPU2.WriteFile(ctx, "/proc/1/spec", []byte(providerSpec), true); err != nil {
-		t.Fatalf("cpu02 write spec: %v", err)
+	if err := p9Node2.WriteFile(ctx, "/proc/1/spec", []byte(providerSpec), true); err != nil {
+		t.Fatalf("node0002 write spec: %v", err)
 	}
-	if err := p9CPU2.WriteFile(ctx, "/proc/1/ctl", []byte("start\n"), false); err != nil {
-		t.Fatalf("cpu02 start provider: %v", err)
+	if err := p9Node2.WriteFile(ctx, "/proc/1/ctl", []byte("start\n"), false); err != nil {
+		t.Fatalf("node0002 start provider: %v", err)
 	}
 
-	svc2Raw, err := p9CPU2.ReadFile(ctx, "/svc/echo.v1")
+	svc2Raw, err := p9Node2.ReadFile(ctx, "/svc/echo.v1")
 	if err != nil || !strings.Contains(string(svc2Raw), "unix ") {
-		t.Fatalf("cpu02 /svc/echo.v1 = (%q, %v)", string(svc2Raw), err)
+		t.Fatalf("node0002 /svc/echo.v1 = (%q, %v)", string(svc2Raw), err)
 	}
 
-	// 2. Point cpu01's upstream /store and echo.v1 /svc route at cpu02 via /ctl.
+	// 2. Point node0001's upstream /store and echo.v1 /svc route at node0002 via /ctl.
 	ctlCmds := fmt.Sprintf("store %s\nroute echo.v1 %s\n", addr2, addr2)
-	if err := p9CPU1.WriteFile(ctx, "/ctl", []byte(ctlCmds), false); err != nil {
-		t.Fatalf("cpu01 /ctl store+route: %v", err)
+	if err := p9Node1.WriteFile(ctx, "/ctl", []byte(ctlCmds), false); err != nil {
+		t.Fatalf("node0001 /ctl store+route: %v", err)
 	}
 
-	// 3. Allocate and start consumer on cpu01 referencing missing /store/<hash> and consuming echo.v1.
-	if _, err := p9CPU1.ReadFile(ctx, "/proc/clone"); err != nil {
-		t.Fatalf("cpu01 /proc/clone: %v", err)
+	// 3. Allocate and start consumer on node0001 referencing missing /store/<hash> and consuming echo.v1.
+	if _, err := p9Node1.ReadFile(ctx, "/proc/clone"); err != nil {
+		t.Fatalf("node0001 /proc/clone: %v", err)
 	}
 	consumerSpec := strings.Join([]string{
 		"name = echo-consumer",
 		"root = /store/" + hash,
-		`exec = "/bin/worker ` + testCPUWorkerArg + ` svc-consumer"`,
+		`exec = "/bin/worker ` + testNodeWorkerArg + ` svc-consumer"`,
 		"restart = never",
 		"consume = echo.v1:unix:/svc/echo",
 	}, "\n")
-	if err := p9CPU1.WriteFile(ctx, "/proc/1/spec", []byte(consumerSpec), true); err != nil {
-		t.Fatalf("cpu01 write consumer spec: %v", err)
+	if err := p9Node1.WriteFile(ctx, "/proc/1/spec", []byte(consumerSpec), true); err != nil {
+		t.Fatalf("node0001 write consumer spec: %v", err)
 	}
-	if err := p9CPU1.WriteFile(ctx, "/proc/1/ctl", []byte("start\n"), false); err != nil {
-		t.Fatalf("cpu01 start consumer (with pipelined /store pull): %v", err)
+	if err := p9Node1.WriteFile(ctx, "/proc/1/ctl", []byte("start\n"), false); err != nil {
+		t.Fatalf("node0001 start consumer (with pipelined /store pull): %v", err)
 	}
 
-	waitBytes, err := p9CPU1.ReadFile(ctx, "/proc/1/wait")
+	waitBytes, err := p9Node1.ReadFile(ctx, "/proc/1/wait")
 	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(waitBytes)), "1 0 ") {
-		stderrBytes, _ := p9CPU1.ReadFile(ctx, "/proc/1/stderr")
-		t.Fatalf("cpu01 consumer wait = (%q, %v), stderr=%q", string(waitBytes), err, string(stderrBytes))
+		stderrBytes, _ := p9Node1.ReadFile(ctx, "/proc/1/stderr")
+		t.Fatalf("node0001 consumer wait = (%q, %v), stderr=%q", string(waitBytes), err, string(stderrBytes))
 	}
 
-	// Verify /store/<hash> was pulled and passes Merkle SHA-256 verification on cpu01.
+	// Verify /store/<hash> was pulled and passes Merkle SHA-256 verification on node0001.
 	if err := node1.Store().Verify(hash); err != nil {
 		t.Fatalf("node1.Store.Verify(%s): %v", hash, err)
 	}
 
-	outBytes, err := p9CPU1.ReadFile(ctx, "/proc/1/stdout")
+	outBytes, err := p9Node1.ReadFile(ctx, "/proc/1/stdout")
 	if err != nil {
-		t.Fatalf("cpu01 ReadFile(/proc/1/stdout): %v", err)
+		t.Fatalf("node0001 ReadFile(/proc/1/stdout): %v", err)
 	}
-	const wantLine = "CONSUMER_GOT=FROM-CPU02-STORE:PLAN9-STREAM-SPLICE\n"
+	const wantLine = "CONSUMER_GOT=FROM-NODE0002-STORE:PLAN9-STREAM-SPLICE\n"
 	if !bytes.Contains(outBytes, []byte(wantLine)) {
-		t.Fatalf("cpu01 consumer stdout = %q, want %q", string(outBytes), wantLine)
+		t.Fatalf("node0001 consumer stdout = %q, want %q", string(outBytes), wantLine)
 	}
 
-	_ = p9CPU1.WriteFile(ctx, "/proc/1/ctl", []byte("purge\n"), false)
-	_ = p9CPU2.WriteFile(ctx, "/proc/1/ctl", []byte("purge\n"), false)
+	_ = p9Node1.WriteFile(ctx, "/proc/1/ctl", []byte("purge\n"), false)
+	_ = p9Node2.WriteFile(ctx, "/proc/1/ctl", []byte("purge\n"), false)
 }
 
 func TestProcStartupFailurePropagatesRerror(t *testing.T) {
-	procDir, runDir, storeDir, srcRoot := setupCPUTestDirs(t)
+	procDir, runDir, storeDir, srcRoot := setupNodeTestDirs(t)
 
 	node, err := NewNode(Config{
-		NodeID:      "cpu01",
+		NodeID:      "node0001",
 		ProcDir:     procDir,
 		RunDir:      runDir,
 		StoreDir:    storeDir,
@@ -803,7 +809,7 @@ func TestProcStartupFailurePropagatesRerror(t *testing.T) {
 	specText := strings.Join([]string{
 		"name = badrdma",
 		"root = " + srcRoot,
-		`exec = "/bin/worker ` + testCPUWorkerArg + ` fail-boot"`,
+		`exec = "/bin/worker ` + testNodeWorkerArg + ` fail-boot"`,
 		"restart = never",
 		"ready = delay:1s",
 	}, "\n")

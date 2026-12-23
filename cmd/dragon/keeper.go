@@ -38,7 +38,7 @@ func runKeeper(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	cfgPath := fs.String("config", "", "Optional key=value configuration file path")
 	listenFlag := fs.String("listen", envOr("DRAGON_KEEPER_LISTEN", envOr("DRAGON_LISTEN", transport.DefaultAddr)), "mTLS TCP listen address ($DRAGON_KEEPER_LISTEN)")
-	advFlag := fs.String("advertise", os.Getenv("DRAGON_ADVERTISE"), "Keeper host:port advertised to CPU nodes for /store pulls ($DRAGON_ADVERTISE)")
+	advFlag := fs.String("advertise", os.Getenv("DRAGON_ADVERTISE"), "Keeper host:port advertised to compute nodes for /store pulls ($DRAGON_ADVERTISE)")
 	idFlag := fs.String("id", os.Getenv("DRAGON_KEEPER_ID"), "Keeper identity (defaults to certificate CN or hostname)")
 	caFlag := fs.String("ca", envOr("DRAGON_CA", defaultPKICACert), "Root CA certificate PEM path ($DRAGON_CA)")
 	certFlag := fs.String("cert", envOr("DRAGON_KEEPER_CERT", defaultPKIKeeperCert), "Keeper node certificate PEM path ($DRAGON_KEEPER_CERT)")
@@ -47,11 +47,11 @@ func runKeeper(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	secretsDirFlag := fs.String("secrets-dir", os.Getenv("DRAGON_SECRETS_DIR"), "Base directory for relative secret paths ($DRAGON_SECRETS_DIR, default -jobs-dir)")
 	ageKeyFlag := fs.String("age-key", envOr("DRAGON_AGE_KEY", os.Getenv("SOPS_AGE_KEY_FILE")), "X25519 age key file for factotum SOPS/age unsealing ($DRAGON_AGE_KEY / $SOPS_AGE_KEY_FILE)")
 	storeDirFlag := fs.String("store-dir", envOr("DRAGON_STORE_DIR", store.DefaultDir), "Authoritative /store directory ($DRAGON_STORE_DIR)")
-	nodesCSVFlag := fs.String("nodes", os.Getenv("DRAGON_NODES"), "Comma-separated <node-id>=<host:port> CPU targets ($DRAGON_NODES)")
+	nodesCSVFlag := fs.String("nodes", os.Getenv("DRAGON_NODES"), "Comma-separated <node-id>=<host:port> node targets ($DRAGON_NODES)")
 	intervalFlag := fs.String("reconcile-interval", envOr("DRAGON_RECONCILE_INTERVAL", keeper.DefaultReconcileInterval.String()), "Background drift reconciliation interval ($DRAGON_RECONCILE_INTERVAL)")
 
 	var nodeFlags repeatStrings
-	fs.Var(&nodeFlags, "node", "CPU server target <node-id>=<host:port> (may be repeated)")
+	fs.Var(&nodeFlags, "node", "Compute node target <node-id>=<host:port> (may be repeated)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -88,6 +88,7 @@ func runKeeper(ctx context.Context, args []string, stdout, stderr io.Writer) int
 			}
 			if v, ok := kv[flagName]; ok && v != "" {
 				*dst = v
+				return
 			}
 		}
 		applyConf("listen", "listen", listenFlag)
