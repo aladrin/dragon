@@ -72,7 +72,7 @@ func runTestWorker(args []string) int {
 		}
 		child := exec.Command(exe, testWorkerArg, "sleep")
 		if err := child.Start(); err != nil {
-			fmt.Fprintf(os.Stderr, "spawn grandchild: %v\n", err)
+			fmt.Fprintf(os.Stderr, "spawn grandchild: %v", err)
 			return 1
 		}
 		fmt.Printf("READY %d %d\n", os.Getpid(), child.Process.Pid)

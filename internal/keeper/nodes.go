@@ -9,11 +9,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aladrin/dragon/internal/cpu"
 	"github.com/aladrin/dragon/internal/p9"
 	"github.com/aladrin/dragon/internal/transport"
 )
+
+const defaultNodeFlushTimeout = 500 * time.Millisecond
 
 // NodeTarget declares a CPU server managed and mounted under /nodes/<Name>.
 type NodeTarget struct {
@@ -110,16 +113,48 @@ func validateNodeTargets(targets []NodeTarget) ([]NodeTarget, error) {
 	return out, nil
 }
 
+func (k *Keeper) nodeRPCContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	to := k.cfg.DialTimeout
+	if to <= 0 {
+		to = DefaultNodeDialTimeout
+	}
+	return context.WithTimeout(ctx, to)
+}
+
+func (k *Keeper) readNodeFile(ctx context.Context, cli *p9.Client, path string) ([]byte, error) {
+	rpcCtx, cancel := k.nodeRPCContext(ctx)
+	defer cancel()
+	return cli.ReadFile(rpcCtx, path)
+}
+
+func (k *Keeper) readNodeDir(ctx context.Context, cli *p9.Client, path string) ([]p9.Dir, error) {
+	rpcCtx, cancel := k.nodeRPCContext(ctx)
+	defer cancel()
+	return cli.ReadDir(rpcCtx, path)
+}
+
+func (k *Keeper) writeNodeFile(ctx context.Context, cli *p9.Client, path string, data []byte, trunc bool) error {
+	rpcCtx, cancel := k.nodeRPCContext(ctx)
+	defer cancel()
+	return cli.WriteFile(rpcCtx, path, data, trunc)
+}
+
 func (k *Keeper) getOrDialNodeClient(ctx context.Context, mn *managedNode) (*p9.Client, error) {
 	if cli := mn.currentClient(); cli != nil {
 		return cli, nil
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, k.cfg.DialTimeout)
+	dialCtx, cancel := k.nodeRPCContext(ctx)
 	defer cancel()
+
+	flushTO := defaultNodeFlushTimeout
+	if k.cfg.DialTimeout > 0 && k.cfg.DialTimeout < flushTO {
+		flushTO = k.cfg.DialTimeout
+	}
 
 	cli, peer, err := transport.Dial9P(dialCtx, mn.target.Addr, k.cfg.ClientTLS, p9.ClientConfig{
 		MSize:          p9.DefaultMSize,
 		PipelineWindow: p9.DefaultPipelineWindow,
+		FlushTimeout:   flushTO,
 		Uname:          k.cfg.KeeperID,
 	})
 	if err != nil {
@@ -172,7 +207,7 @@ func (k *Keeper) connectAndClaimNodes(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		rawSt, err := cli.ReadFile(ctx, "/status")
+		rawSt, err := k.readNodeFile(ctx, cli, "/status")
 		if err != nil {
 			mn.dropClient(cli)
 			k.emitEvent("node_down", fmt.Sprintf("cpu=%s err=%q", mn.target.Name, err.Error()))
@@ -221,7 +256,7 @@ func (k *Keeper) connectAndClaimNodes(ctx context.Context) error {
 		needClaim := ob.st.Epoch < curEpoch || ob.st.Keeper != k.cfg.KeeperID
 		if needClaim {
 			claimLine := fmt.Sprintf("claim %d %s\n", curEpoch, k.cfg.KeeperID)
-			if err := ob.cli.WriteFile(ctx, "/ctl", []byte(claimLine), false); err != nil {
+			if err := k.writeNodeFile(ctx, ob.cli, "/ctl", []byte(claimLine), false); err != nil {
 				if strings.Contains(err.Error(), "stale claim epoch") {
 					k.fenceSelf(fmt.Sprintf("node %s rejected claim %d: %v", ob.mn.target.Name, curEpoch, err))
 					return fmt.Errorf("keeper %s fenced: %w", k.cfg.KeeperID, err)
@@ -256,7 +291,7 @@ func (k *Keeper) pushStoreUpstream(ctx context.Context, mn *managedNode, cli *p9
 	if already {
 		return nil
 	}
-	if err := cli.WriteFile(ctx, "/ctl", []byte("store "+adv+"\n"), false); err != nil {
+	if err := k.writeNodeFile(ctx, cli, "/ctl", []byte("store "+adv+"\n"), false); err != nil {
 		return err
 	}
 	mn.mu.Lock()
@@ -284,13 +319,22 @@ func (k *Keeper) watchNodeEvents(mn *managedNode, cli *p9.Client) context.Cancel
 	go func() {
 		defer k.bgWG.Done()
 
-		fid, err := cli.WalkPath(watchCtx, "/events")
+		walkCtx, walkCancel := k.nodeRPCContext(watchCtx)
+		fid, err := cli.WalkPath(walkCtx, "/events")
+		walkCancel()
 		if err != nil {
 			return
 		}
-		defer func() { _ = fid.Clunk(context.Background()) }()
+		defer func() {
+			clunkCtx, clunkCancel := context.WithTimeout(context.Background(), time.Second)
+			defer clunkCancel()
+			_ = fid.Clunk(clunkCtx)
+		}()
 
-		if err := fid.Open(watchCtx, p9.OREAD); err != nil {
+		openCtx, openCancel := k.nodeRPCContext(watchCtx)
+		err = fid.Open(openCtx, p9.OREAD)
+		openCancel()
+		if err != nil {
 			return
 		}
 

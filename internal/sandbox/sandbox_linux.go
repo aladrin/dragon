@@ -4,12 +4,14 @@ package sandbox
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 // linuxRlimitMemlock is RLIMIT_MEMLOCK (8) on Linux amd64/arm64.
@@ -157,6 +159,12 @@ func linuxApplyInit(cfg *initPayload) (string, error) {
 	}
 
 	// ModeStrict inside newly cloned namespaces.
+	if !cfg.HostNet {
+		if err := bringLinuxLoopbackUp(); err != nil {
+			return "", err
+		}
+	}
+
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return "", fmt.Errorf("make mounts private: %w", err)
 	}
@@ -182,11 +190,18 @@ func linuxApplyInit(cfg *initPayload) (string, error) {
 		return "", fmt.Errorf("mount /proc: %w", err)
 	}
 
+	tmpDir := filepath.Join(mntRoot, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o1777); err != nil {
+		return "", fmt.Errorf("mkdir /tmp: %w", err)
+	}
+	if err := syscall.Mount("tmpfs", tmpDir, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=1777,size=64m"); err != nil {
+		return "", fmt.Errorf("mount /tmp tmpfs: %w", err)
+	}
+
 	for _, rel := range []struct {
 		name string
 		perm os.FileMode
 	}{
-		{"tmp", 0o1777},
 		{"run", 0o755},
 		{"sys", 0o555},
 	} {
@@ -253,6 +268,38 @@ func linuxApplyInit(cfg *initPayload) (string, error) {
 	return cfg.Argv[0], nil
 }
 
+func bringLinuxLoopbackUp() error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("socket AF_INET for lo: %w", err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+
+	// struct ifreq: 16-byte ifr_name followed by 16-bit ifr_flags union (40 bytes total on 64-bit Linux).
+	var ifr [40]byte
+	copy(ifr[:16], "lo")
+	if _, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		uintptr(fd),
+		uintptr(syscall.SIOCGIFFLAGS),
+		uintptr(unsafe.Pointer(&ifr[0])),
+	); errno != 0 {
+		return fmt.Errorf("ioctl SIOCGIFFLAGS lo: %w", errno)
+	}
+	flags := binary.NativeEndian.Uint16(ifr[16:18])
+	flags |= uint16(syscall.IFF_UP)
+	binary.NativeEndian.PutUint16(ifr[16:18], flags)
+	if _, _, errno := syscall.Syscall(
+		syscall.SYS_IOCTL,
+		uintptr(fd),
+		uintptr(syscall.SIOCSIFFLAGS),
+		uintptr(unsafe.Pointer(&ifr[0])),
+	); errno != 0 {
+		return fmt.Errorf("ioctl SIOCSIFFLAGS lo: %w", errno)
+	}
+	return nil
+}
+
 func applyLinuxRlimits(cfg *initPayload) error {
 	if cfg.NoFile > 0 {
 		if err := setRlimitValue(syscall.RLIMIT_NOFILE, cfg.NoFile); err != nil {
@@ -317,7 +364,7 @@ func setupLinuxDev(mntRoot string, extraDevs []string) error {
 		return fmt.Errorf("mount /dev tmpfs: %w", err)
 	}
 
-	devs := []string{"/dev/null", "/dev/zero", "/dev/urandom"}
+	devs := []string{"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"}
 	for _, d := range extraDevs {
 		devs = append(devs, d)
 	}
@@ -359,7 +406,7 @@ func bindIntoRoot(mntRoot, hostSrc, sandboxDst string, readOnly bool) error {
 		return fmt.Errorf("bind %s -> %s: %w", hostSrc, sandboxDst, err)
 	}
 	if readOnly {
-		if err := syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_REC, ""); err != nil {
+		if err := syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_REC, ""); err != nil {
 			return fmt.Errorf("remount %s read-only: %w", sandboxDst, err)
 		}
 	}

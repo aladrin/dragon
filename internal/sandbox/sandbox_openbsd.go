@@ -50,25 +50,40 @@ func (d OpenBSDDriver) Prepare(ctx context.Context, rawCfg PrepareConfig) (*Prep
 		return nil, err
 	}
 
+	rollback := func(cause error) (*Prepared, error) {
+		_ = stager.Unstage(stageRoot)
+		_ = os.RemoveAll(runBase)
+		return nil, cause
+	}
+
 	for _, bm := range cfg.Spec.BindRO {
 		dst := filepath.Join(stageRoot, strings.TrimPrefix(filepath.Clean(bm.Target), "/"))
 		if err := stageReadOnlyBind(ctx, stager, bm.Source, dst); err != nil {
-			_ = stager.Unstage(stageRoot)
-			_ = os.RemoveAll(runBase)
-			return nil, err
+			return rollback(err)
 		}
 	}
 
-	if cfg.Mode == ModeStrict && (cfg.Spec.HasUID || cfg.Spec.HasGID) && os.Geteuid() == 0 {
-		uid, gid := -1, -1
-		if cfg.Spec.HasUID {
-			uid = int(cfg.Spec.UID)
+	if cfg.Mode == ModeStrict {
+		_ = os.Chmod(filepath.Join(stageRoot, "tmp"), 0o1777)
+		if len(cfg.Spec.Exec) > 0 {
+			if err := stageChrootELFRuntime(ctx, "/", stageRoot, cfg.Spec.Exec[0]); err != nil {
+				return rollback(err)
+			}
 		}
-		if cfg.Spec.HasGID {
-			gid = int(cfg.Spec.GID)
-		}
-		for _, writable := range []string{"svc", "svc/listen", "tmp"} {
-			_ = os.Chown(filepath.Join(stageRoot, writable), uid, gid)
+		if os.Geteuid() == 0 {
+			populateOpenBSDDev(stageRoot)
+			if cfg.Spec.HasUID || cfg.Spec.HasGID {
+				uid, gid := -1, -1
+				if cfg.Spec.HasUID {
+					uid = int(cfg.Spec.UID)
+				}
+				if cfg.Spec.HasGID {
+					gid = int(cfg.Spec.GID)
+				}
+				for _, writable := range []string{"svc", "svc/listen"} {
+					_ = os.Chown(filepath.Join(stageRoot, writable), uid, gid)
+				}
+			}
 		}
 	}
 
@@ -92,6 +107,23 @@ func (d OpenBSDDriver) Prepare(ctx context.Context, rawCfg PrepareConfig) (*Prep
 			return errors.Join(err1, err2)
 		},
 	}, nil
+}
+
+func populateOpenBSDDev(stageRoot string) {
+	devDir := filepath.Join(stageRoot, "dev")
+	_ = os.MkdirAll(devDir, 0o755)
+	for _, name := range []string{"null", "zero", "urandom", "random"} {
+		hostDev := filepath.Join("/dev", name)
+		var st syscall.Stat_t
+		if err := syscall.Stat(hostDev, &st); err != nil {
+			continue
+		}
+		dstDev := filepath.Join(devDir, name)
+		_ = os.Remove(dstDev)
+		if err := syscall.Mknod(dstDev, syscall.S_IFCHR|0o666, int(st.Rdev)); err == nil {
+			_ = os.Chmod(dstDev, 0o666)
+		}
+	}
 }
 
 func validateOpenBSDSpec(spec *jobfile.Spec, mode Mode) error {

@@ -1,0 +1,101 @@
+version: 1
+name: dragon-fleet-test
+
+limits:
+  max_memory_mb: 3840
+  max_cpus: 5
+
+synced_folders:
+  - disabled: true
+
+networks:
+  dragon-lan:
+    subnet: 10.241.20.0/24
+    mtu: 9000
+
+machines:
+  keeper01:
+    primary: true
+    hostname: keeper01
+    box: debian/bookworm64
+    cpus: 1
+    memory: 768
+    io_mode: direct
+    nics:
+      - network: dragon-lan
+        ip: 10.241.20.10/24
+    provision:
+      - name: upload-keeper01-bundle
+        type: file
+        source: payload/keeper01
+        destination: /tmp/dragon-stage
+        privileged: true
+      - name: setup-keeper01
+        type: shell
+        path: scripts/setup-node.sh
+        args: ["keeper", "keeper01", "10.241.20.10"]
+        privileged: true
+
+  cpu01:
+    hostname: cpu01
+    box: rockylinux/9
+    cpus: 1
+    memory: 1024
+    io_mode: direct
+    nics:
+      - network: dragon-lan
+        ip: 10.241.20.11/24
+    provision:
+      - name: upload-cpu01-bundle
+        type: file
+        source: payload/cpu01
+        destination: /tmp/dragon-stage
+        privileged: true
+      - name: setup-cpu01
+        type: shell
+        path: scripts/setup-node.sh
+        args: ["cpu", "cpu01", "10.241.20.11"]
+        privileged: true
+
+  cpu02:
+    hostname: cpu02
+    box: openbsd/8.0
+    cpus: 1
+    memory: 768
+    io_mode: direct
+    nics:
+      - network: dragon-lan
+        ip: 10.241.20.12/24
+    provision:
+      - name: upload-cpu02-bundle
+        type: file
+        source: payload/cpu02
+        destination: /tmp/dragon-stage
+        privileged: true
+      - name: setup-cpu02
+        type: shell
+        path: scripts/setup-node.sh
+        args: ["cpu", "cpu02", "10.241.20.12"]
+        privileged: true
+
+  cpu03:
+    hostname: cpu03
+    box: debian/bookworm-arm64
+    arch: arm64
+    cpus: 2
+    memory: 1024
+    io_mode: direct
+    nics:
+      - network: dragon-lan
+        ip: 10.241.20.13/24
+    provision:
+      - name: upload-cpu03-bundle
+        type: file
+        source: payload/cpu03
+        destination: /tmp/dragon-stage
+        privileged: true
+      - name: setup-cpu03
+        type: shell
+        path: scripts/setup-node.sh
+        args: ["cpu", "cpu03", "10.241.20.13"]
+        privileged: true

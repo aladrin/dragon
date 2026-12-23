@@ -10,10 +10,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
-// Reserve upper tag capacity so Tflush calls still have free tags under heavy concurrency.
-const maxNormalTags = 32768
+const (
+	// Reserve upper tag capacity so Tflush calls still have free tags under heavy concurrency.
+	maxNormalTags = 32768
+
+	// DefaultFlushTimeout bounds how long Do waits for Rflush after ctx cancellation
+	// before declaring the underlying transport unresponsive and closing the session.
+	DefaultFlushTimeout = 2 * time.Second
+)
 
 // ClientConfig configures a 9P2000 client session.
 type ClientConfig struct {
@@ -21,6 +28,7 @@ type ClientConfig struct {
 	Uname          string
 	Aname          string
 	PipelineWindow int
+	FlushTimeout   time.Duration
 }
 
 type pendingCall struct {
@@ -32,6 +40,7 @@ type Client struct {
 	rwc            io.ReadWriteCloser
 	msize          uint32
 	pipelineWindow int
+	flushTimeout   time.Duration
 
 	writeMu sync.Mutex
 
@@ -53,6 +62,11 @@ type Client struct {
 
 // NewClient negotiates Tversion + Tattach over rwc and starts the demux loop.
 func NewClient(ctx context.Context, rwc io.ReadWriteCloser, cfg ClientConfig) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		_ = rwc.Close()
+		return nil, err
+	}
+
 	reqMSize := cfg.MSize
 	if reqMSize == 0 {
 		reqMSize = DefaultMSize
@@ -67,6 +81,10 @@ func NewClient(ctx context.Context, rwc io.ReadWriteCloser, cfg ClientConfig) (*
 	if win <= 0 {
 		win = DefaultPipelineWindow
 	}
+	flushTO := cfg.FlushTimeout
+	if flushTO <= 0 {
+		flushTO = DefaultFlushTimeout
+	}
 	uname := cfg.Uname
 	if uname == "" {
 		uname = "dragon"
@@ -76,43 +94,69 @@ func NewClient(ctx context.Context, rwc io.ReadWriteCloser, cfg ClientConfig) (*
 		rwc:            rwc,
 		msize:          reqMSize,
 		pipelineWindow: win,
+		flushTimeout:   flushTO,
 		tagsUsed:       make(map[uint16]struct{}),
 		pending:        make(map[uint16]*pendingCall),
 		done:           make(chan struct{}),
 	}
 	c.tagCond = sync.NewCond(&c.tagMu)
 
-	// Close rwc if caller cancels ctx during the initial synchronous Tversion handshake.
-	hsDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
+	// Abort blocked Tversion/Rversion I/O if ctx is canceled during the handshake,
+	// while ensuring post-return cancellation of a dialCtx cannot close rwc.
+	var hsMu sync.Mutex
+	hsDone := false
+	hsAborted := false
+	stopAbort := context.AfterFunc(ctx, func() {
+		hsMu.Lock()
+		if !hsDone {
+			hsAborted = true
 			_ = rwc.Close()
-		case <-hsDone:
 		}
-	}()
+		hsMu.Unlock()
+	})
+	finishHandshake := func() bool {
+		stopAbort()
+		hsMu.Lock()
+		hsDone = true
+		aborted := hsAborted
+		hsMu.Unlock()
+		return aborted
+	}
 
 	err := WriteFrame(rwc, reqMSize, NoTag, &Tversion{
 		MSize:   reqMSize,
 		Version: Version9P2000,
 	})
 	if err != nil {
-		close(hsDone)
+		aborted := finishHandshake()
 		_ = rwc.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if aborted || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
 		}
 		return nil, err
 	}
 
 	rtag, rmsg, err := ReadFrame(rwc, reqMSize)
-	close(hsDone)
+	aborted := finishHandshake()
 	if err != nil {
+		_ = rwc.Close()
+		if aborted || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
+		}
+		return nil, err
+	}
+	if aborted {
 		_ = rwc.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, err
+		return nil, context.Canceled
 	}
 	if rtag != NoTag {
 		_ = rwc.Close()
@@ -299,7 +343,8 @@ func (c *Client) removePending(tag uint16) {
 
 // Do executes a single 9P2000 request/response transaction. If ctx is canceled
 // while the request is in flight, Do automatically issues Tflush(oldtag) and
-// waits for Rflush before releasing the tag back to the tag pool.
+// waits up to FlushTimeout for Rflush before either releasing the tag or closing
+// an unresponsive session.
 func (c *Client) Do(ctx context.Context, req Message) (Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -346,24 +391,26 @@ func (c *Client) Do(ctx context.Context, req Message) (Message, error) {
 		return nil, c.connErr()
 
 	case <-ctx.Done():
-		c.flushOldTag(tag)
+		flushed := c.flushOldTag(tag)
 		c.removePending(tag)
-		c.releaseTag(tag)
+		if flushed {
+			c.releaseTag(tag)
+		}
 		return nil, ctx.Err()
 	}
 }
 
-func (c *Client) flushOldTag(oldtag uint16) {
+func (c *Client) flushOldTag(oldtag uint16) bool {
 	ftag, err := c.acquireTag(true)
 	if err != nil {
-		return
+		return false
 	}
 	fcall := &pendingCall{ch: make(chan Message, 1)}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		c.releaseTag(ftag)
-		return
+		return false
 	}
 	c.pending[ftag] = fcall
 	c.mu.Unlock()
@@ -375,17 +422,36 @@ func (c *Client) flushOldTag(oldtag uint16) {
 		c.removePending(ftag)
 		c.releaseTag(ftag)
 		_ = c.shutdown(werr)
-		return
+		return false
 	}
+
+	timer := time.NewTimer(c.flushTimeout)
+	defer timer.Stop()
 
 	select {
 	case _, ok := <-fcall.ch:
 		if ok {
 			c.releaseTag(ftag)
+			return true
 		}
+		return false
 	case <-c.done:
 		c.removePending(ftag)
+		return false
+	case <-timer.C:
+		c.removePending(ftag)
+		_ = c.shutdown(fmt.Errorf("p9: Tflush(%d) timed out after %s", oldtag, c.flushTimeout))
+		return false
 	}
+}
+
+func (c *Client) clunkBestEffort(f *ClientFid) {
+	if f == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.flushTimeout)
+	defer cancel()
+	_ = f.Clunk(ctx)
 }
 
 // SplitPath normalizes a slash-delimited 9P path into clean walk elements.
@@ -424,7 +490,7 @@ func (c *Client) StatPath(ctx context.Context, path string) (Dir, error) {
 	if err != nil {
 		return Dir{}, err
 	}
-	defer func() { _ = f.Clunk(context.Background()) }()
+	defer c.clunkBestEffort(f)
 	return f.Stat(ctx)
 }
 
@@ -434,7 +500,7 @@ func (c *Client) ReadDir(ctx context.Context, path string) ([]Dir, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Clunk(context.Background()) }()
+	defer c.clunkBestEffort(f)
 
 	if err := f.Open(ctx, OREAD); err != nil {
 		return nil, err
@@ -465,7 +531,7 @@ func (c *Client) CopyFile(ctx context.Context, path string, dst io.Writer) (int6
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = f.Clunk(context.Background()) }()
+	defer c.clunkBestEffort(f)
 
 	st, err := f.Stat(ctx)
 	if err != nil {
@@ -514,7 +580,7 @@ func (c *Client) WriteFile(ctx context.Context, path string, data []byte, trunc 
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Clunk(context.Background()) }()
+	defer c.clunkBestEffort(f)
 
 	mode := OWRITE
 	if trunc {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -483,6 +484,142 @@ func TestTflushCancelsBlockingReadCleanly(t *testing.T) {
 	}
 	if string(got) != "ok\n" {
 		t.Fatalf("post-flush /status = %q, want %q", string(got), "ok\n")
+	}
+}
+
+func TestNewClientDialContextCancelAfterReturn(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	root := newMemDir("/", 1)
+	root.children["status"] = newMemFile("status", 2, []byte("keeper=keeper01 state=active\n"))
+	srv := NewServer(&memFS{root: root}, ServerConfig{})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				_ = srv.ServeConn(srvCtx, c)
+				_ = c.Close()
+			}(conn)
+		}
+	}()
+	defer func() {
+		srvCancel()
+		_ = ln.Close()
+		wg.Wait()
+	}()
+
+	for i := 0; i < 200; i++ {
+		rawConn, derr := net.Dial("tcp", ln.Addr().String())
+		if derr != nil {
+			t.Fatalf("iter %d Dial: %v", i, derr)
+		}
+		dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cli, cerr := NewClient(dialCtx, rawConn, ClientConfig{})
+		cancel()
+		if cerr != nil {
+			_ = rawConn.Close()
+			t.Fatalf("iter %d NewClient: %v", i, cerr)
+		}
+		runtime.Gosched()
+		got, rerr := cli.ReadFile(context.Background(), "/status")
+		_ = cli.Close()
+		if rerr != nil {
+			t.Fatalf("iter %d ReadFile(/status): %v", i, rerr)
+		}
+		if string(got) != "keeper=keeper01 state=active\n" {
+			t.Fatalf("iter %d /status = %q", i, string(got))
+		}
+	}
+}
+
+type blackholeRWC struct {
+	inner     io.ReadWriteCloser
+	blackhole atomic.Bool
+	closedCh  chan struct{}
+	closeOnce sync.Once
+}
+
+func (b *blackholeRWC) Read(p []byte) (int, error) {
+	if b.blackhole.Load() {
+		<-b.closedCh
+		return 0, net.ErrClosed
+	}
+	return b.inner.Read(p)
+}
+
+func (b *blackholeRWC) Write(p []byte) (int, error) {
+	if b.blackhole.Load() {
+		select {
+		case <-b.closedCh:
+			return 0, net.ErrClosed
+		default:
+			return len(p), nil
+		}
+	}
+	return b.inner.Write(p)
+}
+
+func (b *blackholeRWC) Close() error {
+	b.closeOnce.Do(func() {
+		close(b.closedCh)
+	})
+	return b.inner.Close()
+}
+
+func TestFlushTimeoutClosesBlackholedSession(t *testing.T) {
+	root := newMemDir("/", 1)
+	root.children["status"] = newMemFile("status", 2, []byte("ok\n"))
+	sConn, cConn := net.Pipe()
+	srv := NewServer(&memFS{root: root}, ServerConfig{})
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.ServeConn(srvCtx, sConn)
+	}()
+	defer func() {
+		srvCancel()
+		_ = sConn.Close()
+		<-srvDone
+	}()
+
+	bh := &blackholeRWC{inner: cConn, closedCh: make(chan struct{})}
+	cli, err := NewClient(context.Background(), bh, ClientConfig{
+		FlushTimeout: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	if _, err := cli.ReadFile(context.Background(), "/status"); err != nil {
+		t.Fatalf("initial ReadFile: %v", err)
+	}
+
+	bh.blackhole.Store(true)
+	start := time.Now()
+	rpcCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err = cli.ReadFile(rpcCtx, "/status")
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on blackholed peer, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("blackholed ReadFile took %s, expected bounded flush timeout", elapsed)
 	}
 }
 

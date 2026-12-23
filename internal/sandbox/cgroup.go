@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // CgroupSpec defines Linux cgroupsv2 controller limits and NUMA/CPU pinning.
@@ -19,11 +20,19 @@ type CgroupSpec struct {
 	NUMAMems string
 }
 
-const cgroupCPUPeriodUS = 100000
+const (
+	cgroupCPUPeriodUS = 100000
+	sysfsCgroupMount  = "/sys/fs/cgroup"
+)
 
 // ApplyCgroup creates <root>/<id>, enables required cgroupsv2 subtree controllers
-// on <root>, and writes configured resource and affinity limits.
+// across the cgroup hierarchy leading to <root>, and writes configured resource
+// and affinity limits.
 func ApplyCgroup(root, id string, spec CgroupSpec) (string, error) {
+	return applyCgroupWithMount(sysfsCgroupMount, root, id, spec)
+}
+
+func applyCgroupWithMount(mountRoot, root, id string, spec CgroupSpec) (string, error) {
 	if root == "" {
 		return "", errors.New("sandbox: empty cgroup root")
 	}
@@ -33,6 +42,8 @@ func ApplyCgroup(root, id string, spec CgroupSpec) (string, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return "", fmt.Errorf("sandbox: mkdir cgroup root %s: %w", root, err)
 	}
+
+	ancestors, strictKernelFS := cgroupAncestorChain(mountRoot, root)
 
 	var controllers []string
 	if spec.MemMax > 0 {
@@ -48,9 +59,17 @@ func ApplyCgroup(root, id string, spec CgroupSpec) (string, error) {
 		controllers = append(controllers, "+cpuset")
 	}
 	if len(controllers) > 0 {
-		// Best-effort enablement on parent root; leaf knob writes below enforce hard errors
-		// if a required controller is unavailable or undelegated.
-		_ = writeCgroupKnob(filepath.Join(root, "cgroup.subtree_control"), strings.Join(controllers, " "))
+		// Propagate controller delegation top-down from the cgroupv2 root to <root>;
+		// leaf knob writes below enforce hard errors if any required controller is unavailable.
+		joined := strings.Join(controllers, " ")
+		for _, dir := range ancestors {
+			knob := filepath.Join(dir, "cgroup.subtree_control")
+			if err := writeCgroupKnobMode(knob, joined, strictKernelFS); err != nil && strictKernelFS {
+				for _, ctrl := range controllers {
+					_ = writeCgroupKnobMode(knob, ctrl, true)
+				}
+			}
+		}
 	}
 
 	cgPath := filepath.Join(root, id)
@@ -59,36 +78,36 @@ func ApplyCgroup(root, id string, spec CgroupSpec) (string, error) {
 	}
 
 	rollback := func(cause error) (string, error) {
-		_ = DestroyCgroup(cgPath)
+		_ = destroyCgroupWithMount(mountRoot, cgPath)
 		return "", cause
 	}
 
 	if spec.MemMax > 0 {
 		val := strconv.FormatUint(spec.MemMax, 10)
-		if err := writeCgroupKnob(filepath.Join(cgPath, "memory.max"), val); err != nil {
+		if err := writeCgroupKnobMode(filepath.Join(cgPath, "memory.max"), val, strictKernelFS); err != nil {
 			return rollback(fmt.Errorf("sandbox: write memory.max: %w", err))
 		}
 	}
 	if spec.CPUMax > 0 {
 		quota := uint64(spec.CPUMax) * (cgroupCPUPeriodUS / 100)
 		val := fmt.Sprintf("%d %d", quota, cgroupCPUPeriodUS)
-		if err := writeCgroupKnob(filepath.Join(cgPath, "cpu.max"), val); err != nil {
+		if err := writeCgroupKnobMode(filepath.Join(cgPath, "cpu.max"), val, strictKernelFS); err != nil {
 			return rollback(fmt.Errorf("sandbox: write cpu.max: %w", err))
 		}
 	}
 	if spec.PidsMax > 0 {
 		val := strconv.FormatUint(uint64(spec.PidsMax), 10)
-		if err := writeCgroupKnob(filepath.Join(cgPath, "pids.max"), val); err != nil {
+		if err := writeCgroupKnobMode(filepath.Join(cgPath, "pids.max"), val, strictKernelFS); err != nil {
 			return rollback(fmt.Errorf("sandbox: write pids.max: %w", err))
 		}
 	}
 	if spec.CPUSet != "" {
-		if err := writeCgroupKnob(filepath.Join(cgPath, "cpuset.cpus"), spec.CPUSet); err != nil {
+		if err := writeCgroupKnobMode(filepath.Join(cgPath, "cpuset.cpus"), spec.CPUSet, strictKernelFS); err != nil {
 			return rollback(fmt.Errorf("sandbox: write cpuset.cpus: %w", err))
 		}
 	}
 	if spec.NUMAMems != "" {
-		if err := writeCgroupKnob(filepath.Join(cgPath, "cpuset.mems"), spec.NUMAMems); err != nil {
+		if err := writeCgroupKnobMode(filepath.Join(cgPath, "cpuset.mems"), spec.NUMAMems, strictKernelFS); err != nil {
 			return rollback(fmt.Errorf("sandbox: write cpuset.mems: %w", err))
 		}
 	}
@@ -104,7 +123,8 @@ func AttachCgroupPID(cgroupPath string, pid int) error {
 	if pid <= 0 {
 		return fmt.Errorf("sandbox: invalid pid %d", pid)
 	}
-	if err := writeCgroupKnob(filepath.Join(cgroupPath, "cgroup.procs"), strconv.Itoa(pid)); err != nil {
+	strict := isWithinCgroupMount(sysfsCgroupMount, cgroupPath)
+	if err := writeCgroupKnobMode(filepath.Join(cgroupPath, "cgroup.procs"), strconv.Itoa(pid), strict); err != nil {
 		return fmt.Errorf("sandbox: attach pid %d to %s: %w", pid, cgroupPath, err)
 	}
 	return nil
@@ -161,6 +181,10 @@ func KillCgroup(cgroupPath string) error {
 
 // DestroyCgroup kills remaining tasks and removes the cgroup directory.
 func DestroyCgroup(cgroupPath string) error {
+	return destroyCgroupWithMount(sysfsCgroupMount, cgroupPath)
+}
+
+func destroyCgroupWithMount(mountRoot, cgroupPath string) error {
 	if cgroupPath == "" || filepath.Clean(cgroupPath) == "/" {
 		return nil
 	}
@@ -169,14 +193,55 @@ func DestroyCgroup(cgroupPath string) error {
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	// Allow clean removal of file-backed mock cgroup trees in unit tests.
-	if !strings.HasPrefix(filepath.Clean(cgroupPath), "/sys/fs/cgroup") {
-		return os.RemoveAll(cgroupPath)
+	if isWithinCgroupMount(mountRoot, cgroupPath) {
+		// Kernel task exit after SIGKILL is asynchronous; retry briefly on EBUSY.
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for errors.Is(err, syscall.EBUSY) && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			_ = KillCgroup(cgroupPath)
+			err = os.Remove(cgroupPath)
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+		}
+		return err
 	}
-	return err
+	// Allow clean removal of file-backed mock cgroup trees in unit tests.
+	return os.RemoveAll(cgroupPath)
 }
 
-func writeCgroupKnob(path, value string) error {
+func cgroupAncestorChain(mountRoot, root string) ([]string, bool) {
+	cleanRoot := filepath.Clean(root)
+	if !isWithinCgroupMount(mountRoot, cleanRoot) {
+		return []string{cleanRoot}, false
+	}
+	cleanMount := filepath.Clean(mountRoot)
+	rel, err := filepath.Rel(cleanMount, cleanRoot)
+	if err != nil || rel == "." {
+		return []string{cleanMount}, true
+	}
+	dirs := []string{cleanMount}
+	cur := cleanMount
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		dirs = append(dirs, cur)
+	}
+	return dirs, true
+}
+
+func isWithinCgroupMount(mountRoot, path string) bool {
+	cleanMount := filepath.Clean(strings.TrimSpace(mountRoot))
+	if cleanMount == "" || cleanMount == "." || cleanMount == "/" {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	return cleanPath == cleanMount || strings.HasPrefix(cleanPath, cleanMount+string(filepath.Separator))
+}
+
+func writeCgroupKnobMode(path, value string, strict bool) error {
 	f, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err == nil {
 		_, werr := f.Write([]byte(value))
@@ -187,6 +252,9 @@ func writeCgroupKnob(path, value string) error {
 		return cerr
 	}
 	if errors.Is(err, os.ErrNotExist) {
+		if strict {
+			return fmt.Errorf("cgroup controller knob %s unavailable (controller not enabled or delegated): %w", path, err)
+		}
 		return os.WriteFile(path, []byte(value), 0o644)
 	}
 	return err

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aladrin/dragon/internal/cpu"
 	"github.com/aladrin/dragon/internal/jobfile"
@@ -85,7 +86,7 @@ func (k *Keeper) collectClusterSnapshot(ctx context.Context) (*clusterSnapshot, 
 		if cli == nil {
 			continue
 		}
-		rawSt, err := cli.ReadFile(ctx, "/status")
+		rawSt, err := k.readNodeFile(ctx, cli, "/status")
 		if err != nil {
 			mn.dropClient(cli)
 			continue
@@ -121,13 +122,13 @@ func (k *Keeper) collectClusterSnapshot(ctx context.Context) (*clusterSnapshot, 
 		}
 
 		pidToProc := make(map[int]string)
-		procEntries, err := cli.ReadDir(ctx, "/proc")
+		procEntries, err := k.readNodeDir(ctx, cli, "/proc")
 		if err == nil {
 			for _, pe := range procEntries {
 				if pe.Name == "clone" || (pe.Qid.Type&p9.QTDIR == 0 && pe.Mode&p9.DMDIR == 0) {
 					continue
 				}
-				pRaw, rerr := cli.ReadFile(ctx, "/proc/"+pe.Name+"/status")
+				pRaw, rerr := k.readNodeFile(ctx, cli, "/proc/"+pe.Name+"/status")
 				if rerr != nil {
 					continue
 				}
@@ -154,10 +155,10 @@ func (k *Keeper) collectClusterSnapshot(ctx context.Context) (*clusterSnapshot, 
 			}
 		}
 
-		svcEntries, err := cli.ReadDir(ctx, "/svc")
+		svcEntries, err := k.readNodeDir(ctx, cli, "/svc")
 		if err == nil {
 			for _, se := range svcEntries {
-				sRaw, rerr := cli.ReadFile(ctx, "/svc/"+se.Name)
+				sRaw, rerr := k.readNodeFile(ctx, cli, "/svc/"+se.Name)
 				if rerr != nil {
 					continue
 				}
@@ -252,7 +253,7 @@ func (k *Keeper) convergeRoutes(ctx context.Context, snap *clusterSnapshot) {
 			continue
 		}
 		payload := strings.Join(cmds, "\n") + "\n"
-		if err := ns.cli.WriteFile(ctx, "/ctl", []byte(payload), false); err != nil {
+		if err := k.writeNodeFile(ctx, ns.cli, "/ctl", []byte(payload), false); err != nil {
 			continue
 		}
 		ns.node.mu.Lock()
@@ -283,7 +284,8 @@ func (k *Keeper) applyJob(ctx context.Context, mj *managedJob, forceRestart bool
 	k.convergeRoutes(ctx, snap)
 
 	mj.setActive(true)
-	return k.convergeSingleJobLocked(ctx, snap, mj, spec, string(canonBytes), forceRestart)
+	_, err = k.convergeSingleJobLocked(ctx, snap, mj, spec, string(canonBytes), forceRestart)
+	return err
 }
 
 func (k *Keeper) stopJob(ctx context.Context, mj *managedJob) error {
@@ -344,7 +346,8 @@ func (k *Keeper) scaleJob(ctx context.Context, mj *managedJob, replicas int) err
 		return err
 	}
 	k.convergeRoutes(ctx, snap)
-	return k.convergeSingleJobLocked(ctx, snap, mj, updated, updated.Format(), false)
+	_, err = k.convergeSingleJobLocked(ctx, snap, mj, updated, updated.Format(), false)
+	return err
 }
 
 // Reconcile executes one synchronous fleet drift-recovery and route-convergence pass.
@@ -367,13 +370,15 @@ func (k *Keeper) Reconcile(ctx context.Context) error {
 		if !active || spec == nil {
 			continue
 		}
-		if err := k.convergeSingleJobLocked(ctx, snap, mj, spec, string(canonBytes), false); err != nil {
+		mutated, err := k.convergeSingleJobLocked(ctx, snap, mj, spec, string(canonBytes), false)
+		if err != nil {
 			errs = append(errs, err)
 		}
-		// Refresh snapshot after mutations so subsequent jobs see updated placement and /svc endpoints.
-		if nextSnap, serr := k.collectClusterSnapshot(ctx); serr == nil {
-			snap = nextSnap
-			k.convergeRoutes(ctx, snap)
+		if mutated {
+			if nextSnap, serr := k.collectClusterSnapshot(ctx); serr == nil {
+				snap = nextSnap
+				k.convergeRoutes(ctx, snap)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -386,7 +391,7 @@ func (k *Keeper) convergeSingleJobLocked(
 	spec *jobfile.Spec,
 	canonSpec string,
 	forceRestart bool,
-) error {
+) (bool, error) {
 	existingByRep := make(map[int][]liveProc)
 	var extras []liveProc
 	for _, lp := range snap.byJob[mj.name] {
@@ -419,7 +424,7 @@ func (k *Keeper) convergeSingleJobLocked(
 			if spec.Spread.Mode == jobfile.SpreadHost && occupiedHosts[lp.node.target.Name] > 0 {
 				continue
 			}
-			remoteSpecRaw, rerr := lp.cli.ReadFile(ctx, "/proc/"+lp.status.ID+"/spec")
+			remoteSpecRaw, rerr := k.readNodeFile(ctx, lp.cli, "/proc/"+lp.status.ID+"/spec")
 			if rerr != nil || strings.TrimSpace(string(remoteSpecRaw)) != strings.TrimSpace(canonSpec) {
 				continue
 			}
@@ -444,11 +449,11 @@ func (k *Keeper) convergeSingleJobLocked(
 		}
 	}
 	if spec.Spread.Mode == jobfile.SpreadHost && eligibleCount < spec.Replicas {
-		return fmt.Errorf("keeper: job %s requires %d eligible distinct hosts for spread=host, have %d",
+		return false, fmt.Errorf("keeper: job %s requires %d eligible distinct hosts for spread=host, have %d",
 			mj.name, spec.Replicas, eligibleCount)
 	}
 	if spec.Spread.Mode == jobfile.SpreadPin && eligibleCount == 0 {
-		return fmt.Errorf("keeper: job %s pinned node %q is unavailable, drained, or incompatible",
+		return false, fmt.Errorf("keeper: job %s pinned node %q is unavailable, drained, or incompatible",
 			mj.name, spec.Spread.Node)
 	}
 
@@ -470,16 +475,17 @@ func (k *Keeper) convergeSingleJobLocked(
 			for _, old := range existingByRep[rep] {
 				_ = stopAndPurgeRemote(ctx, old.cli, old.status.ID)
 				nodeProcDelta[old.node.target.Name]--
+				mutated = true
 			}
 		}
 
 		targetNS, err := selectTargetNode(snap, spec, occupiedHosts, nodeProcDelta)
 		if err != nil {
-			return fmt.Errorf("keeper: schedule %s.%d: %w", mj.name, rep, err)
+			return mutated, fmt.Errorf("keeper: schedule %s.%d: %w", mj.name, rep, err)
 		}
 		procID, err := k.launchReplica(ctx, targetNS, mj.name, rep, spec, canonSpec)
 		if err != nil {
-			return err
+			return mutated, err
 		}
 		occupiedHosts[targetNS.node.target.Name]++
 		nodeProcDelta[targetNS.node.target.Name]++
@@ -500,7 +506,7 @@ func (k *Keeper) convergeSingleJobLocked(
 			k.convergeRoutes(ctx, postSnap)
 		}
 	}
-	return nil
+	return mutated, nil
 }
 
 func findNodeSnap(snap *clusterSnapshot, name string) *nodeSnapshot {
@@ -632,8 +638,14 @@ func (k *Keeper) launchReplica(
 	}
 
 	procPrefix := "/proc/" + procID
+	purgeBestEffort := func() {
+		pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ns.cli.WriteFile(pCtx, procPrefix+"/ctl", []byte("purge\n"), false)
+	}
+
 	if err := ns.cli.WriteFile(ctx, procPrefix+"/spec", []byte(canonSpec), true); err != nil {
-		_ = ns.cli.WriteFile(context.Background(), procPrefix+"/ctl", []byte("purge\n"), false)
+		purgeBestEffort()
 		return "", formatNodeProcErr(ns.node.target.Name, procID, err)
 	}
 
@@ -651,12 +663,12 @@ func (k *Keeper) launchReplica(
 	err = ns.cli.WriteFile(ctx, procPrefix+"/ctl", ctlPayload, false)
 	sandbox.ZeroBytes(ctlPayload)
 	if err != nil {
-		_ = ns.cli.WriteFile(context.Background(), procPrefix+"/ctl", []byte("purge\n"), false)
+		purgeBestEffort()
 		return "", formatNodeProcErr(ns.node.target.Name, procID, err)
 	}
 
 	if err := ns.cli.WriteFile(ctx, procPrefix+"/ctl", []byte("start\n"), false); err != nil {
-		_ = ns.cli.WriteFile(context.Background(), procPrefix+"/ctl", []byte("purge\n"), false)
+		purgeBestEffort()
 		return "", formatNodeProcErr(ns.node.target.Name, procID, err)
 	}
 	return procID, nil
