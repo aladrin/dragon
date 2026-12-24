@@ -88,7 +88,7 @@ Built-in Zero-Mount 9P Client:
 VFS Mount & Packaging Helpers:
   dragon mount  [-backend auto|v9fs|9pfuse|unix] <target>  Mount or bridge 9P2000 tree
   dragon store  pack | verify | ls | gc             Content-addressed /store/<sha256> tools
-  dragon ca     init | sign-node | sign-client      Offline Ed25519 TLS CA utility
+  dragon ca     init | sign-node | sign-client | age-keygen  Offline hybrid PQ PKI & age keygen
 
 Meta:
   dragon version                                    Print version and target platform

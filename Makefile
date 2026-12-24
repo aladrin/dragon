@@ -47,8 +47,8 @@ check-hygiene:
 	@pat_sops='ENC\[AES256''_GCM,data:'; \
 	pat_vault='^\$$ANSIBLE''_VAULT;[0-9]'; \
 	pat_pkey='^-----BEGIN [A-Z0-9 ]*''PRIVATE KEY-----'; \
-	pat_age_sec='AGE-SECRET''-KEY-1'; \
-	pat_age_pub='age1''[02-9ac-hj-np-z]{58}'; \
+	pat_age_sec='AGE-SECRET''-KEY-(PQ-)?1'; \
+	pat_age_pub='age1''(pq1[02-9ac-hj-np-z]{100,}|[02-9ac-hj-np-z]{58})'; \
 	bad=$$(find . \
 		\( -name .git -o -name vendor -o -name bin -o -name dist \) -prune \
 		-o -type f ! -name "$(BINARY)" -print | \

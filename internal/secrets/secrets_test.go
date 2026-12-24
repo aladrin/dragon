@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aladrin/dragon/internal/jobfile"
 )
@@ -44,10 +44,6 @@ func TestRFC8439Poly1305AndChaCha20Poly1305Vectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chacha20Poly1305Seal: %v", err)
 	}
-	wantCT := "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
-		"3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36" +
-		"92p"[:2]
-	_ = wantCT
 	const rfcCipherAndTag = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
 		"3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36" +
 		"92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc" +
@@ -72,33 +68,66 @@ func TestRFC8439Poly1305AndChaCha20Poly1305Vectors(t *testing.T) {
 	}
 }
 
-func TestAgeX25519Bech32MultiChunkAndArmorRoundTrip(t *testing.T) {
-	id1, err := GenerateAgeIdentity()
+func TestAgeHybridPQDefaultAndClassicalX25519Fallback(t *testing.T) {
+	pq1, err := GenerateAgeIdentity()
 	if err != nil {
 		t.Fatalf("GenerateAgeIdentity(1): %v", err)
 	}
-	defer id1.Zero()
+	defer pq1.Zero()
+	if !pq1.IsPostQuantum() || !strings.HasPrefix(pq1.Recipient(), "age1pq1") {
+		t.Fatalf("expected default identity to be post-quantum age1pq1..., got %q", pq1.Recipient())
+	}
+	if !strings.HasPrefix(pq1.EncodeString(), "AGE-SECRET"+"-KEY-PQ-1") {
+		t.Fatalf("unexpected PQ secret key HRP")
+	}
 
-	id2, err := GenerateAgeIdentity()
+	pq2, err := GenerateAgeIdentity()
 	if err != nil {
 		t.Fatalf("GenerateAgeIdentity(2): %v", err)
 	}
-	defer id2.Zero()
+	defer pq2.Zero()
 
-	keyFileText := fmt.Sprintf("# dragon keeper factotum key\n# public: %s\n%s\n", id2.Recipient(), id2.EncodeString())
+	classic, err := GenerateClassicalAgeIdentity()
+	if err != nil {
+		t.Fatalf("GenerateClassicalAgeIdentity: %v", err)
+	}
+	defer classic.Zero()
+	if classic.IsPostQuantum() || !strings.HasPrefix(classic.Recipient(), "age1") || strings.HasPrefix(classic.Recipient(), "age1pq1") {
+		t.Fatalf("unexpected classical recipient %q", classic.Recipient())
+	}
+	if !strings.HasPrefix(classic.EncodeString(), "AGE-SECRET"+"-KEY-1") {
+		t.Fatalf("unexpected classical secret key HRP")
+	}
+
+	// Combined keyfile holding both hybrid PQ and legacy classical identities.
+	keyFileText := FormatAgeKeyFile(pq2, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)) +
+		"\n" + FormatAgeKeyFile(classic, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC))
 	parsedIDs, err := ParseAgeIdentities(strings.NewReader(keyFileText))
-	if err != nil || len(parsedIDs) != 1 {
-		t.Fatalf("ParseAgeIdentities = (%v, %v)", parsedIDs, err)
+	if err != nil || len(parsedIDs) != 2 {
+		t.Fatalf("ParseAgeIdentities = (%v, %v), want 2 identities", parsedIDs, err)
 	}
-	defer parsedIDs[0].Zero()
+	defer func() {
+		for _, id := range parsedIDs {
+			id.Zero()
+		}
+	}()
 
-	pub1, err := ParseAgeRecipient(id1.Recipient())
-	if err != nil {
-		t.Fatalf("ParseAgeRecipient(1): %v", err)
+	pqPub1, err := ParseAgeRecipient(pq1.Recipient())
+	if err != nil || !pqPub1.IsPostQuantum() {
+		t.Fatalf("ParseAgeRecipient(pq1) = (%v, %v)", pqPub1, err)
 	}
-	pub2, err := ParseAgeRecipient(id2.Recipient())
-	if err != nil {
-		t.Fatalf("ParseAgeRecipient(2): %v", err)
+	pqPub2, err := ParseAgeRecipient(pq2.Recipient())
+	if err != nil || !pqPub2.IsPostQuantum() {
+		t.Fatalf("ParseAgeRecipient(pq2) = (%v, %v)", pqPub2, err)
+	}
+	classicPub, err := ParseAgeRecipient(classic.Recipient())
+	if err != nil || classicPub.IsPostQuantum() {
+		t.Fatalf("ParseAgeRecipient(classic) = (%v, %v)", classicPub, err)
+	}
+
+	// Mixing post-quantum and classical recipients on the same ciphertext must be rejected.
+	if _, err := EncryptAge([]byte("secret"), []*AgeRecipient{pqPub1, classicPub}, false); !errors.Is(err, ErrMixedRecipientQuantumClass) {
+		t.Fatalf("expected ErrMixedRecipientQuantumClass, got %v", err)
 	}
 
 	// 150 KiB spans 3 STREAM 64 KiB chunks; also test empty 0-byte payload.
@@ -108,18 +137,25 @@ func TestAgeX25519Bech32MultiChunkAndArmorRoundTrip(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name  string
-		data  []byte
-		armor bool
+		name       string
+		recipients []*AgeRecipient
+		wantStanza string
+		data       []byte
+		armor      bool
 	}{
-		{"EmptyBinary", nil, false},
-		{"MultiChunkBinary", multiChunk, false},
-		{"MultiChunkArmored", multiChunk, true},
+		{"PQEmptyBinary", []*AgeRecipient{pqPub1, pqPub2}, "-> mlkem768x25519 ", nil, false},
+		{"PQMultiChunkBinary", []*AgeRecipient{pqPub1, pqPub2}, "-> mlkem768x25519 ", multiChunk, false},
+		{"PQMultiChunkArmored", []*AgeRecipient{pqPub1, pqPub2}, "-> mlkem768x25519 ", multiChunk, true},
+		{"ClassicalFallbackBinary", []*AgeRecipient{classicPub}, "-> X25519 ", multiChunk, false},
+		{"ClassicalFallbackArmored", []*AgeRecipient{classicPub}, "-> X25519 ", []byte("legacy-sops-dek-32-bytes-ok!!!!!"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ct, err := EncryptAge(tc.data, []*ecdh.PublicKey{pub1, pub2}, tc.armor)
+			ct, err := EncryptAge(tc.data, tc.recipients, tc.armor)
 			if err != nil {
 				t.Fatalf("EncryptAge: %v", err)
+			}
+			if !tc.armor && !bytes.Contains(ct, []byte(tc.wantStanza)) {
+				t.Fatalf("binary header missing expected stanza %q", tc.wantStanza)
 			}
 			got, err := DecryptAge(ct, parsedIDs)
 			if err != nil {
@@ -129,9 +165,11 @@ func TestAgeX25519Bech32MultiChunkAndArmorRoundTrip(t *testing.T) {
 				t.Fatalf("decrypted length = %d, want %d", len(got), len(tc.data))
 			}
 
-			unmatched, _ := GenerateAgeIdentity()
-			defer unmatched.Zero()
-			if _, err := DecryptAge(ct, []*AgeIdentity{unmatched}); !errors.Is(err, ErrNoMatchingIdentity) {
+			unmatchedPQ, _ := GenerateAgeIdentity()
+			defer unmatchedPQ.Zero()
+			unmatchedClassic, _ := GenerateClassicalAgeIdentity()
+			defer unmatchedClassic.Zero()
+			if _, err := DecryptAge(ct, []*AgeIdentity{unmatchedPQ, unmatchedClassic}); !errors.Is(err, ErrNoMatchingIdentity) {
 				t.Fatalf("expected ErrNoMatchingIdentity, got %v", err)
 			}
 		})
@@ -172,57 +210,72 @@ func TestSOPSUnsealerYAMLJSONDotenvAndContainment(t *testing.T) {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 
-	id, err := GenerateAgeIdentity()
+	pqID, err := GenerateAgeIdentity()
 	if err != nil {
 		t.Fatalf("GenerateAgeIdentity: %v", err)
 	}
-	defer id.Zero()
+	defer pqID.Zero()
+
+	classicID, err := GenerateClassicalAgeIdentity()
+	if err != nil {
+		t.Fatalf("GenerateClassicalAgeIdentity: %v", err)
+	}
+	defer classicID.Zero()
 
 	keyPath := filepath.Join(t.TempDir(), "keys.txt")
-	if err := os.WriteFile(keyPath, []byte(id.EncodeString()+"\n"), 0o600); err != nil {
+	keyBody := pqID.EncodeString() + "\n" + classicID.EncodeString() + "\n"
+	if err := os.WriteFile(keyPath, []byte(keyBody), 0o600); err != nil {
 		t.Fatalf("WriteFile key: %v", err)
 	}
-	rcpt, err := ParseAgeRecipient(id.Recipient())
+	pqRcpt, err := ParseAgeRecipient(pqID.Recipient())
 	if err != nil {
-		t.Fatalf("ParseAgeRecipient: %v", err)
+		t.Fatalf("ParseAgeRecipient(pq): %v", err)
+	}
+	classicRcpt, err := ParseAgeRecipient(classicID.Recipient())
+	if err != nil {
+		t.Fatalf("ParseAgeRecipient(classic): %v", err)
 	}
 
 	dek := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
 		t.Fatalf("rand dek: %v", err)
 	}
-	armoredDEK, err := EncryptAge(dek, []*ecdh.PublicKey{rcpt}, true)
+	armoredPQDEK, err := EncryptAge(dek, []*AgeRecipient{pqRcpt}, true)
 	if err != nil {
-		t.Fatalf("EncryptAge(dek): %v", err)
+		t.Fatalf("EncryptAge(pq dek): %v", err)
+	}
+	armoredClassicDEK, err := EncryptAge(dek, []*AgeRecipient{classicRcpt}, true)
+	if err != nil {
+		t.Fatalf("EncryptAge(classic dek): %v", err)
 	}
 
 	encSession := sealTestSOPSLeaf(t, dek, []string{"session_key"}, "sops-yaml-session-secret")
 	encDBPass := sealTestSOPSLeaf(t, dek, []string{"db", "password"}, "postgres-rdma-pw-99")
 
-	// 1. Write SOPS v3 YAML file.
+	// 1. Write SOPS v3 YAML file wrapped with default hybrid post-quantum mlkem768x25519.
 	var indentedArmor strings.Builder
-	for _, line := range strings.Split(strings.TrimRight(string(armoredDEK), "\n"), "\n") {
+	for _, line := range strings.Split(strings.TrimRight(string(armoredPQDEK), "\n"), "\n") {
 		indentedArmor.WriteString("                " + line + "\n")
 	}
 	yamlDoc := fmt.Sprintf(
 		"session_key: %s\ndb:\n    password: %s\nsops:\n    kms: []\n    age:\n        - recipient: %s\n          enc: |\n%s    version: 3.9.0\n",
 		encSession,
 		encDBPass,
-		id.Recipient(),
+		pqID.Recipient(),
 		indentedArmor.String(),
 	)
 	if err := os.WriteFile(filepath.Join(secDir, "web.sops.yaml"), []byte(yamlDoc), 0o600); err != nil {
 		t.Fatalf("WriteFile yaml: %v", err)
 	}
 
-	// 2. Write SOPS v3 JSON file.
+	// 2. Write SOPS v3 JSON file wrapped with classical X25519 fallback recipient.
 	jsonObj := map[string]any{
 		"api_token": sealTestSOPSLeaf(t, dek, []string{"api_token"}, "json-token-value"),
 		"sops": map[string]any{
 			"age": []any{
 				map[string]any{
-					"recipient": id.Recipient(),
-					"enc":       string(armoredDEK),
+					"recipient": classicID.Recipient(),
+					"enc":       string(armoredClassicDEK),
 				},
 			},
 		},
@@ -232,19 +285,19 @@ func TestSOPSUnsealerYAMLJSONDotenvAndContainment(t *testing.T) {
 		t.Fatalf("WriteFile json: %v", err)
 	}
 
-	// 3. Write SOPS v3 dotenv file and standalone .age file.
-	envEscapedDEK := strings.ReplaceAll(strings.TrimRight(string(armoredDEK), "\n"), "\n", `\n`)
+	// 3. Write SOPS v3 dotenv file and standalone PQ .age file.
+	envEscapedDEK := strings.ReplaceAll(strings.TrimRight(string(armoredPQDEK), "\n"), "\n", `\n`)
 	envDoc := fmt.Sprintf(
 		"CLUSTER_COOKIE=%s\nsops_age__list_0__map_recipient=%s\nsops_age__list_0__map_enc=%s\n",
 		sealTestSOPSLeaf(t, dek, []string{"CLUSTER_COOKIE"}, "dotenv-cookie-42"),
-		id.Recipient(),
+		pqID.Recipient(),
 		envEscapedDEK,
 	)
 	if err := os.WriteFile(filepath.Join(secDir, "cluster.sops.env"), []byte(envDoc), 0o600); err != nil {
 		t.Fatalf("WriteFile env: %v", err)
 	}
 
-	rawAgeCT, err := EncryptAge([]byte("raw-tls-key-material"), []*ecdh.PublicKey{rcpt}, false)
+	rawAgeCT, err := EncryptAge([]byte("raw-tls-key-material"), []*AgeRecipient{pqRcpt}, false)
 	if err != nil {
 		t.Fatalf("EncryptAge raw: %v", err)
 	}
@@ -287,7 +340,7 @@ func TestSOPSUnsealerYAMLJSONDotenvAndContainment(t *testing.T) {
 
 	// Moving an encrypted value under a different YAML key must fail SOPS path AAD authentication!
 	swappedYAML := strings.Replace(yamlDoc, "session_key:", "renamed_key:", 1)
-	if _, err := UnsealSOPSBytes([]byte(swappedYAML), ".yaml", "renamed_key", []*AgeIdentity{id}); err == nil {
+	if _, err := UnsealSOPSBytes([]byte(swappedYAML), ".yaml", "renamed_key", []*AgeIdentity{pqID}); err == nil {
 		t.Fatal("expected SOPS path-rename AAD mismatch to fail authentication")
 	}
 

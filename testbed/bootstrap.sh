@@ -24,9 +24,9 @@ build_artifacts() {
 		echo "==> Cross-compiling dragon & workload (${goos}/${goarch}, CGO_ENABLED=0)..."
 		(
 			cd "${REPO_DIR}"
-			CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+			GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
 				go build -trimpath -ldflags="-s -w" -o "${outdir}/dragon" ./cmd/dragon
-			CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+			GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
 				go build -trimpath -ldflags="-s -w" -o "${outdir}/workload" ./testbed/workload
 		)
 		chmod 0755 "${outdir}/dragon" "${outdir}/workload"
@@ -83,7 +83,7 @@ stage_workspace() {
 	HOST_DRAGON="${DIST_DIR}/linux-amd64/dragon"
 	PKI_DIR="${STAGE_DIR}/.ephemeral/pki"
 
-	echo "==> Generating ephemeral Ed25519 cluster PKI in ${PKI_DIR}..."
+	echo "==> Generating ephemeral hybrid PQ (ML-DSA-44 + Ed25519) cluster PKI in ${PKI_DIR}..."
 	"${HOST_DRAGON}" ca init -dir "${PKI_DIR}" -cn dragon-testbed-ca -force >/dev/null
 	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.10,127.0.0.1,keeper01" -force keeper01 >/dev/null
 	"${HOST_DRAGON}" ca sign-node -dir "${PKI_DIR}" -hosts "10.241.20.10,127.0.0.1,keeper02" -force keeper02 >/dev/null
@@ -235,7 +235,7 @@ run_acceptance() {
 		/usr/local/sbin/dragon cat -addr 127.0.0.1:5640 /nodes/node0003/status | grep -q "os=linux arch=arm64.*epoch=1 keeper=keeper01"
 		/usr/local/sbin/dragon stat -addr 127.0.0.1:5640 /status /nodes/node0002/status >/dev/null
 	'
-	echo "  Fleet mTLS 9P2000 attach & epoch=1 claim across Linux amd64, OpenBSD 8.0, and Linux arm64: OK"
+	echo "  Fleet hybrid PQ mTLS 9P2000 attach & epoch=1 claim across Linux amd64, OpenBSD 8.0, and Linux arm64: OK"
 
 	echo "==> [2/9] Verifying synchronous 9P Rerror diagnostics on failed job rollout..."
 	vm_root keeper01 '

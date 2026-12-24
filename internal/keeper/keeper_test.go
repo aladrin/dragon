@@ -2,7 +2,6 @@ package keeper
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -379,6 +378,9 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 		t.Fatalf("GenerateAgeIdentity: %v", err)
 	}
 	defer ageID.Zero()
+	if !ageID.IsPostQuantum() {
+		t.Fatal("expected default GenerateAgeIdentity to produce hybrid post-quantum key")
+	}
 
 	ageKeyFile := filepath.Join(t.TempDir(), "age.key")
 	if err := os.WriteFile(ageKeyFile, []byte(ageID.EncodeString()+"\n"), 0o600); err != nil {
@@ -388,14 +390,14 @@ func TestKeeperRolloutSecretsStorePullSVCSpliceDrainAndFencing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseAgeRecipient: %v", err)
 	}
-	dbSecCT, err := secrets.EncryptAge([]byte("pg-master-key"), []*ecdh.PublicKey{rcpt}, true)
+	dbSecCT, err := secrets.EncryptAge([]byte("pg-master-key"), []*secrets.AgeRecipient{rcpt}, true)
 	if err != nil {
 		t.Fatalf("EncryptAge db: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(secDir, "db.age"), dbSecCT, 0o600); err != nil {
 		t.Fatalf("WriteFile db.age: %v", err)
 	}
-	webSecCT, err := secrets.EncryptAge([]byte("web-api-token"), []*ecdh.PublicKey{rcpt}, false)
+	webSecCT, err := secrets.EncryptAge([]byte("web-api-token"), []*secrets.AgeRecipient{rcpt}, false)
 	if err != nil {
 		t.Fatalf("EncryptAge web: %v", err)
 	}

@@ -1,6 +1,6 @@
-// Package mount bridges dragon's Ed25519 mTLS 1.3 DRAGON/1 9P2000 transport to
-// local OS VFS mountpoints (Linux kernel v9fs trans=fd and plan9port 9pfuse)
-// and local 0600 UNIX domain 9P2000 sockets.
+// Package mount bridges dragon's hybrid post-quantum (X25519MLKEM768 + Ed25519)
+// mTLS 1.3 DRAGON/1 9P2000 transport to local OS VFS mountpoints (Linux kernel
+// v9fs trans=fd and plan9port 9pfuse) and local 0600 UNIX domain 9P2000 sockets.
 package mount
 
 import (

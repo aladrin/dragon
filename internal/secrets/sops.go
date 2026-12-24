@@ -19,8 +19,9 @@ import (
 
 var sopsLeafPrefix = "ENC[AES256" + "_GCM,"
 
-// Unsealer holds keeper-side age X25519 identities in memory and unseals
-// SOPS v3 (YAML, JSON, dotenv) and standalone .age secret files on demand.
+// Unsealer holds keeper-side age identities (hybrid ML-KEM-768+X25519 or
+// classical X25519) in memory and unseals SOPS v3 (YAML, JSON, dotenv) and
+// standalone .age secret files on demand.
 type Unsealer struct {
 	baseDir string
 
@@ -62,7 +63,7 @@ func NewUnsealer(cfg Config) (*Unsealer, error) {
 	}, nil
 }
 
-// HasIdentities reports whether at least one X25519 age identity is loaded.
+// HasIdentities reports whether at least one age identity is loaded.
 func (u *Unsealer) HasIdentities() bool {
 	u.mu.RLock()
 	n := len(u.identities)

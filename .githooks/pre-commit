@@ -17,10 +17,11 @@ if [ -n "$STAGED_ADDED" ]; then
 	PAT_SOPS='ENC\[AES256''_GCM,data:'
 	PAT_VAULT='^\$ANSIBLE''_VAULT;[0-9]'
 	PAT_PKEY='^-----BEGIN [A-Z0-9 ]*''PRIVATE KEY-----'
-	PAT_AGE='AGE-SECRET''-KEY-1'
+	PAT_AGE='AGE-SECRET''-KEY-(PQ-)?1'
+	PAT_AGE_PUB='age1''(pq1[02-9ac-hj-np-z]{100,}|[02-9ac-hj-np-z]{58})'
 	BAD_FILES="$(
 		printf '%s\n' "$STAGED_ADDED" | while IFS= read -r f; do
-			if [ -n "$f" ] && git show ":$f" 2>/dev/null | grep -Eq "${PAT_SOPS}|${PAT_VAULT}|${PAT_PKEY}|${PAT_AGE}"; then
+			if [ -n "$f" ] && git show ":$f" 2>/dev/null | grep -Eq "${PAT_SOPS}|${PAT_VAULT}|${PAT_PKEY}|${PAT_AGE}|${PAT_AGE_PUB}"; then
 				printf '  %s\n' "$f"
 			fi
 		done

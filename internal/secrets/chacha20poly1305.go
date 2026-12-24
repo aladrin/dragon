@@ -1,7 +1,8 @@
 // Package secrets implements dragon's keeper-only factotum secret unsealer,
-// supporting age-encryption.org/v1 (X25519) identities and SOPS v3 AES256_GCM
-// encrypted YAML, JSON, and dotenv files completely in memory with zero CGO
-// or external module dependencies.
+// defaulting to hybrid post-quantum age-encryption.org/v1 (ML-KEM-768 + X25519,
+// age1pq1...) with transparent fallback to classical X25519 (age1...) across
+// standalone .age and SOPS v3 AES256_GCM encrypted YAML, JSON, and dotenv files
+// completely in memory with zero CGO or external module dependencies.
 package secrets
 
 import (

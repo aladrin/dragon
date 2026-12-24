@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/hmac"
+	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,46 +15,121 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/aladrin/dragon/internal/sandbox"
 )
 
 const (
-	ageHeaderV1      = "age-encryption.org/v1"
-	ageX25519Info    = "age-encryption.org/v1/X25519"
-	ageStreamChunkSz = 64 << 10
-	bech32Charset    = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+	ageHeaderV1       = "age-encryption.org/v1"
+	ageX25519Info     = "age-encryption.org/v1/X25519"
+	agePQInfo         = "age-encryption.org/mlkem768x25519"
+	ageStanzaX25519   = "X25519"
+	ageStanzaPQ       = "mlkem768x25519"
+	agePQEncSize      = 1088 + 32
+	agePQPubSize      = 1184 + 32
+	ageWrappedKeySize = 16 + polyTagSize
+	ageStreamChunkSz  = 64 << 10
+	bech32Charset     = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 )
 
 var (
-	ageSecretHRP = "age-secret" + "-key-"
-	agePublicHRP = "age"
-	ageArmorBeg  = "-----BEGIN AGE " + "ENCRYPTED FILE-----"
-	ageArmorEnd  = "-----END AGE " + "ENCRYPTED FILE-----"
-	ageB64       = base64.RawStdEncoding.Strict()
+	ageSecretHRP   = "age-secret" + "-key-"
+	agePQSecretHRP = "age-secret" + "-key-pq-"
+	agePublicHRP   = "age"
+	agePQPublicHRP = "age1" + "pq"
+	ageArmorBeg    = "-----BEGIN AGE " + "ENCRYPTED FILE-----"
+	ageArmorEnd    = "-----END AGE " + "ENCRYPTED FILE-----"
+	ageB64         = base64.RawStdEncoding.Strict()
 
-	// ErrNoMatchingIdentity indicates none of the loaded X25519 age identities matched the file's recipients.
-	ErrNoMatchingIdentity = errors.New("secrets: no matching age X25519 identity for encrypted payload")
+	// ErrNoMatchingIdentity indicates none of the loaded age identities
+	// (hybrid ML-KEM-768+X25519 or classical X25519) matched the file's recipients.
+	ErrNoMatchingIdentity = errors.New("secrets: no matching age identity for encrypted payload")
+
+	// ErrMixedRecipientQuantumClass indicates post-quantum and classical recipients
+	// were mixed on the same ciphertext, which would downgrade PQ confidentiality.
+	ErrMixedRecipientQuantumClass = errors.New("secrets: cannot mix post-quantum and classical age recipients on the same payload")
 )
 
-// AgeIdentity holds an X25519 age private key in memory.
-type AgeIdentity struct {
-	scalar [32]byte
-	priv   *ecdh.PrivateKey
-	pub    [32]byte
+// AgeRecipient holds an age public recipient key: either hybrid post-quantum
+// ML-KEM-768 + X25519 (age1pq1..., default) or classical X25519 (age1...).
+type AgeRecipient struct {
+	pqPub  hpke.PublicKey
+	x25519 *ecdh.PublicKey
 }
 
-// GenerateAgeIdentity creates a fresh random X25519 age identity.
+// IsPostQuantum reports whether r uses hybrid ML-KEM-768 + X25519 encapsulation.
+func (r *AgeRecipient) IsPostQuantum() bool {
+	return r != nil && r.pqPub != nil
+}
+
+// String formats the Bech32 public recipient string (age1pq1... or age1...).
+func (r *AgeRecipient) String() string {
+	if r == nil {
+		return ""
+	}
+	if r.pqPub != nil {
+		s, _ := bech32Encode(agePQPublicHRP, r.pqPub.Bytes(), false)
+		return s
+	}
+	if r.x25519 != nil {
+		s, _ := bech32Encode(agePublicHRP, r.x25519.Bytes(), false)
+		return s
+	}
+	return ""
+}
+
+// AgeIdentity holds an age private key in memory: either a hybrid post-quantum
+// ML-KEM-768 + X25519 seed (PQ-Bech32-secret-key, default) or a classical
+// X25519 scalar (X25519-Bech32-secret-key, legacy fallback).
+type AgeIdentity struct {
+	seed   [32]byte
+	pqPriv hpke.PrivateKey
+	xPriv  *ecdh.PrivateKey
+	xPub   [32]byte
+}
+
+// IsPostQuantum reports whether id is a hybrid ML-KEM-768 + X25519 identity.
+func (id *AgeIdentity) IsPostQuantum() bool {
+	return id != nil && id.pqPriv != nil
+}
+
+// GenerateAgeIdentity creates a fresh random hybrid post-quantum
+// ML-KEM-768 + X25519 age identity (PQ-Bech32-secret-key / age1pq1...).
 func GenerateAgeIdentity() (*AgeIdentity, error) {
 	var raw [32]byte
 	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
 		return nil, err
 	}
 	defer sandbox.ZeroBytes(raw[:])
-	return newAgeIdentityFromScalar(raw[:])
+	return newPQAgeIdentityFromSeed(raw[:])
 }
 
-func newAgeIdentityFromScalar(raw []byte) (*AgeIdentity, error) {
+// GenerateClassicalAgeIdentity creates a fresh random classical X25519 age
+// identity (X25519-Bech32-secret-key / age1...) for legacy fallback interoperability.
+func GenerateClassicalAgeIdentity() (*AgeIdentity, error) {
+	var raw [32]byte
+	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
+		return nil, err
+	}
+	defer sandbox.ZeroBytes(raw[:])
+	return newClassicalAgeIdentityFromScalar(raw[:])
+}
+
+func newPQAgeIdentityFromSeed(raw []byte) (*AgeIdentity, error) {
+	if len(raw) != 32 {
+		return nil, fmt.Errorf("secrets: invalid MLKEM768-X25519 seed length %d", len(raw))
+	}
+	priv, err := hpke.MLKEM768X25519().NewPrivateKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("secrets: invalid MLKEM768-X25519 key: %w", err)
+	}
+	id := &AgeIdentity{pqPriv: priv}
+	copy(id.seed[:], raw)
+	return id, nil
+}
+
+func newClassicalAgeIdentityFromScalar(raw []byte) (*AgeIdentity, error) {
 	if len(raw) != 32 {
 		return nil, fmt.Errorf("secrets: invalid X25519 scalar length %d", len(raw))
 	}
@@ -61,57 +137,142 @@ func newAgeIdentityFromScalar(raw []byte) (*AgeIdentity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("secrets: invalid X25519 key: %w", err)
 	}
-	id := &AgeIdentity{priv: priv}
-	copy(id.scalar[:], raw)
-	copy(id.pub[:], priv.PublicKey().Bytes())
+	id := &AgeIdentity{xPriv: priv}
+	copy(id.seed[:], raw)
+	copy(id.xPub[:], priv.PublicKey().Bytes())
 	return id, nil
 }
 
-// Zero wipes the raw scalar buffer inside id.
+// Zero wipes the raw seed/scalar buffers inside id.
 func (id *AgeIdentity) Zero() {
-	if id != nil {
-		sandbox.ZeroBytes(id.scalar[:])
+	if id == nil {
+		return
 	}
+	sandbox.ZeroBytes(id.seed[:])
+	if id.pqPriv != nil {
+		if b, err := id.pqPriv.Bytes(); err == nil {
+			sandbox.ZeroBytes(b)
+		}
+	}
+}
+
+// AgeRecipient returns the structured public recipient for id.
+func (id *AgeIdentity) AgeRecipient() *AgeRecipient {
+	if id == nil {
+		return nil
+	}
+	if id.pqPriv != nil {
+		return &AgeRecipient{pqPub: id.pqPriv.PublicKey()}
+	}
+	if id.xPriv != nil {
+		return &AgeRecipient{x25519: id.xPriv.PublicKey()}
+	}
+	return nil
 }
 
 // Recipient formats the public recipient Bech32 string for id.
 func (id *AgeIdentity) Recipient() string {
-	s, _ := bech32Encode(agePublicHRP, id.pub[:], false)
+	if id == nil {
+		return ""
+	}
+	if id.pqPriv != nil {
+		s, _ := bech32Encode(agePQPublicHRP, id.pqPriv.PublicKey().Bytes(), false)
+		return s
+	}
+	s, _ := bech32Encode(agePublicHRP, id.xPub[:], false)
 	return s
 }
 
 // EncodeString formats the secret identity Bech32 string for id.
 func (id *AgeIdentity) EncodeString() string {
-	s, _ := bech32Encode(ageSecretHRP, id.scalar[:], true)
+	if id == nil {
+		return ""
+	}
+	if id.pqPriv != nil {
+		s, _ := bech32Encode(agePQSecretHRP, id.seed[:], true)
+		return s
+	}
+	s, _ := bech32Encode(ageSecretHRP, id.seed[:], true)
 	return s
 }
 
-// ParseAgeRecipient decodes an age1... Bech32 X25519 recipient public key.
-func ParseAgeRecipient(s string) (*ecdh.PublicKey, error) {
-	hrp, data, err := bech32Decode(strings.TrimSpace(s))
+// FormatAgeKeyFile renders an age-keygen compatible key file containing comment
+// metadata and the secret identity line.
+func FormatAgeKeyFile(id *AgeIdentity, created time.Time) string {
+	if id == nil {
+		return ""
+	}
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	return fmt.Sprintf("# created: %s\n# public key: %s\n%s\n",
+		created.UTC().Format(time.RFC3339),
+		id.Recipient(),
+		id.EncodeString(),
+	)
+}
+
+// ParseAgeRecipient decodes a hybrid post-quantum age1pq1... (ML-KEM-768 + X25519)
+// or classical age1... (X25519) Bech32 recipient public key.
+func ParseAgeRecipient(s string) (*AgeRecipient, error) {
+	trimmed := strings.TrimSpace(s)
+	if strings.ToLower(trimmed) != trimmed {
+		return nil, errors.New("secrets: age recipient must be lowercase bech32")
+	}
+	hrp, data, err := bech32Decode(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("secrets: invalid age recipient: %w", err)
 	}
-	if hrp != agePublicHRP || len(data) != 32 {
-		return nil, fmt.Errorf("secrets: unexpected recipient hrp %q or length %d", hrp, len(data))
+	switch hrp {
+	case agePQPublicHRP:
+		if len(data) != agePQPubSize {
+			return nil, fmt.Errorf("secrets: unexpected post-quantum recipient length %d, want %d", len(data), agePQPubSize)
+		}
+		pk, err := hpke.MLKEM768X25519().NewPublicKey(data)
+		if err != nil {
+			return nil, fmt.Errorf("secrets: invalid MLKEM768-X25519 recipient: %w", err)
+		}
+		return &AgeRecipient{pqPub: pk}, nil
+	case agePublicHRP:
+		if len(data) != 32 {
+			return nil, fmt.Errorf("secrets: unexpected X25519 recipient length %d, want 32", len(data))
+		}
+		pk, err := ecdh.X25519().NewPublicKey(data)
+		if err != nil {
+			return nil, fmt.Errorf("secrets: invalid X25519 recipient: %w", err)
+		}
+		return &AgeRecipient{x25519: pk}, nil
+	default:
+		return nil, fmt.Errorf("secrets: unexpected recipient hrp %q", hrp)
 	}
-	return ecdh.X25519().NewPublicKey(data)
 }
 
-// ParseAgeIdentity decodes a single X25519 secret key line.
+// ParseAgeIdentity decodes a single hybrid post-quantum (PQ-Bech32-secret-key)
+// or classical X25519 (X25519-Bech32-secret-key) secret key line.
 func ParseAgeIdentity(s string) (*AgeIdentity, error) {
 	hrp, data, err := bech32Decode(strings.TrimSpace(s))
 	if err != nil {
 		return nil, fmt.Errorf("secrets: invalid age identity: %w", err)
 	}
 	defer sandbox.ZeroBytes(data)
-	if hrp != ageSecretHRP || len(data) != 32 {
-		return nil, fmt.Errorf("secrets: unexpected identity hrp %q or length %d", hrp, len(data))
+	switch hrp {
+	case agePQSecretHRP:
+		if len(data) != 32 {
+			return nil, fmt.Errorf("secrets: unexpected post-quantum identity length %d, want 32", len(data))
+		}
+		return newPQAgeIdentityFromSeed(data)
+	case ageSecretHRP:
+		if len(data) != 32 {
+			return nil, fmt.Errorf("secrets: unexpected X25519 identity length %d, want 32", len(data))
+		}
+		return newClassicalAgeIdentityFromScalar(data)
+	default:
+		return nil, fmt.Errorf("secrets: unexpected identity hrp %q", hrp)
 	}
-	return newAgeIdentityFromScalar(data)
 }
 
-// ParseAgeIdentities parses an age key file stream (ignoring blank lines and `#` comments).
+// ParseAgeIdentities parses an age key file stream (ignoring blank lines and
+// `#` comments), supporting hybrid ML-KEM-768+X25519 and classical X25519 keys.
 func ParseAgeIdentities(r io.Reader) ([]*AgeIdentity, error) {
 	var out []*AgeIdentity
 	sc := bufio.NewScanner(r)
@@ -143,7 +304,8 @@ func ParseAgeIdentities(r io.Reader) ([]*AgeIdentity, error) {
 	return out, nil
 }
 
-// LoadAgeIdentitiesFile loads one or more X25519 identities from path.
+// LoadAgeIdentitiesFile loads one or more hybrid PQ or classical X25519
+// identities from path.
 func LoadAgeIdentitiesFile(path string) ([]*AgeIdentity, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -153,11 +315,28 @@ func LoadAgeIdentitiesFile(path string) ([]*AgeIdentity, error) {
 	return ParseAgeIdentities(f)
 }
 
-// EncryptAge encrypts plaintext to one or more X25519 recipients using age-encryption.org/v1.
-func EncryptAge(plaintext []byte, recipients []*ecdh.PublicKey, armor bool) ([]byte, error) {
+// EncryptAge encrypts plaintext to one or more recipients using age-encryption.org/v1,
+// emitting hybrid post-quantum mlkem768x25519 stanzas for PQ recipients (or classical
+// X25519 stanzas when encrypting exclusively to classical recipients).
+func EncryptAge(plaintext []byte, recipients []*AgeRecipient, armor bool) ([]byte, error) {
 	if len(recipients) == 0 {
 		return nil, errors.New("secrets: at least one recipient required")
 	}
+	var hasPQ, hasClassical bool
+	for _, rcpt := range recipients {
+		if rcpt == nil || (rcpt.pqPub == nil && rcpt.x25519 == nil) {
+			return nil, errors.New("secrets: nil or uninitialized age recipient")
+		}
+		if rcpt.pqPub != nil {
+			hasPQ = true
+		} else {
+			hasClassical = true
+		}
+	}
+	if hasPQ && hasClassical {
+		return nil, ErrMixedRecipientQuantumClass
+	}
+
 	var fileKey [16]byte
 	if _, err := io.ReadFull(rand.Reader, fileKey[:]); err != nil {
 		return nil, err
@@ -169,6 +348,23 @@ func EncryptAge(plaintext []byte, recipients []*ecdh.PublicKey, armor bool) ([]b
 
 	var zeroNonce [12]byte
 	for _, rcpt := range recipients {
+		if rcpt.pqPub != nil {
+			enc, sender, err := hpke.NewSender(rcpt.pqPub, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(agePQInfo))
+			if err != nil {
+				return nil, fmt.Errorf("secrets: setup MLKEM768-X25519 HPKE sender: %w", err)
+			}
+			wrapped, err := sender.Seal(nil, fileKey[:])
+			if err != nil {
+				return nil, fmt.Errorf("secrets: wrap file key with MLKEM768-X25519: %w", err)
+			}
+			hdr.WriteString("-> " + ageStanzaPQ + " ")
+			hdr.WriteString(ageB64.EncodeToString(enc))
+			hdr.WriteByte('\n')
+			writeAgeStanzaBody(&hdr, wrapped)
+			sandbox.ZeroBytes(wrapped)
+			continue
+		}
+
 		var ephScalar [32]byte
 		if _, err := io.ReadFull(rand.Reader, ephScalar[:]); err != nil {
 			return nil, err
@@ -178,14 +374,14 @@ func EncryptAge(plaintext []byte, recipients []*ecdh.PublicKey, armor bool) ([]b
 		if err != nil {
 			return nil, err
 		}
-		shared, err := ephPriv.ECDH(rcpt)
+		shared, err := ephPriv.ECDH(rcpt.x25519)
 		if err != nil {
 			return nil, err
 		}
 		ephPub := ephPriv.PublicKey().Bytes()
 		salt := make([]byte, 64)
 		copy(salt[0:32], ephPub)
-		copy(salt[32:64], rcpt.Bytes())
+		copy(salt[32:64], rcpt.x25519.Bytes())
 
 		wrapKey := hkdfSHA256(shared, salt, ageX25519Info, 32)
 		sandbox.ZeroBytes(shared)
@@ -195,11 +391,11 @@ func EncryptAge(plaintext []byte, recipients []*ecdh.PublicKey, armor bool) ([]b
 			return nil, err
 		}
 
-		hdr.WriteString("-> X25519 ")
+		hdr.WriteString("-> " + ageStanzaX25519 + " ")
 		hdr.WriteString(ageB64.EncodeToString(ephPub))
 		hdr.WriteByte('\n')
-		hdr.WriteString(ageB64.EncodeToString(wrapped))
-		hdr.WriteByte('\n')
+		writeAgeStanzaBody(&hdr, wrapped)
+		sandbox.ZeroBytes(wrapped)
 	}
 
 	hdr.WriteString("---")
@@ -253,7 +449,20 @@ func EncryptAge(plaintext []byte, recipients []*ecdh.PublicKey, armor bool) ([]b
 	return armorAgeBytes(out.Bytes()), nil
 }
 
-// DecryptAge decrypts a binary or ASCII-armored age-encryption.org/v1 payload in memory.
+func writeAgeStanzaBody(w *bytes.Buffer, body []byte) {
+	enc := ageB64.EncodeToString(body)
+	for len(enc) >= 64 {
+		w.WriteString(enc[:64])
+		w.WriteByte('\n')
+		enc = enc[64:]
+	}
+	w.WriteString(enc)
+	w.WriteByte('\n')
+}
+
+// DecryptAge decrypts a binary or ASCII-armored age-encryption.org/v1 payload in
+// memory, supporting hybrid post-quantum mlkem768x25519 stanzas by default with
+// transparent fallback to classical X25519 stanzas.
 func DecryptAge(ciphertext []byte, identities []*AgeIdentity) ([]byte, error) {
 	if len(identities) == 0 {
 		return nil, errors.New("secrets: no age identities provided")
@@ -282,36 +491,66 @@ func DecryptAge(ciphertext []byte, identities []*AgeIdentity) ([]byte, error) {
 
 	var fileKey []byte
 	for _, st := range stanzas {
-		if st.typ != "X25519" || len(st.args) != 1 || len(st.body) != 32 {
-			continue
-		}
-		ephBytes, derr := ageB64.DecodeString(st.args[0])
-		if derr != nil || len(ephBytes) != 32 {
-			return nil, errors.New("secrets: invalid age X25519 ephemeral share")
-		}
-		ephPub, perr := ecdh.X25519().NewPublicKey(ephBytes)
-		if perr != nil {
-			return nil, fmt.Errorf("secrets: invalid age X25519 share: %w", perr)
-		}
-		for _, id := range identities {
-			shared, cerr := id.priv.ECDH(ephPub)
-			if cerr != nil {
-				continue
+		switch st.typ {
+		case ageStanzaPQ:
+			if len(st.args) != 1 || len(st.body) != ageWrappedKeySize {
+				return nil, errors.New("secrets: invalid age mlkem768x25519 recipient stanza")
 			}
-			salt := make([]byte, 64)
-			copy(salt[0:32], ephBytes)
-			copy(salt[32:64], id.pub[:])
-			wrapKey := hkdfSHA256(shared, salt, ageX25519Info, 32)
-			sandbox.ZeroBytes(shared)
+			encBytes, derr := ageB64.DecodeString(st.args[0])
+			if derr != nil || len(encBytes) != agePQEncSize {
+				return nil, errors.New("secrets: invalid age mlkem768x25519 encapsulated key")
+			}
+			for _, id := range identities {
+				if id == nil || id.pqPriv == nil {
+					continue
+				}
+				rcpt, rerr := hpke.NewRecipient(encBytes, id.pqPriv, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte(agePQInfo))
+				if rerr != nil {
+					return nil, fmt.Errorf("secrets: invalid age mlkem768x25519 share: %w", rerr)
+				}
+				fk, oerr := rcpt.Open(nil, st.body)
+				if oerr == nil && len(fk) == 16 {
+					fileKey = fk
+					break
+				}
+				sandbox.ZeroBytes(fk)
+			}
 
-			var zeroNonce [12]byte
-			fk, oerr := chacha20Poly1305Open(wrapKey, zeroNonce[:], st.body, nil)
-			sandbox.ZeroBytes(wrapKey)
-			if oerr == nil && len(fk) == 16 {
-				fileKey = fk
-				break
+		case ageStanzaX25519:
+			if len(st.args) != 1 || len(st.body) != ageWrappedKeySize {
+				return nil, errors.New("secrets: invalid age X25519 recipient stanza")
 			}
-			sandbox.ZeroBytes(fk)
+			ephBytes, derr := ageB64.DecodeString(st.args[0])
+			if derr != nil || len(ephBytes) != 32 {
+				return nil, errors.New("secrets: invalid age X25519 ephemeral share")
+			}
+			ephPub, perr := ecdh.X25519().NewPublicKey(ephBytes)
+			if perr != nil {
+				return nil, fmt.Errorf("secrets: invalid age X25519 share: %w", perr)
+			}
+			for _, id := range identities {
+				if id == nil || id.xPriv == nil {
+					continue
+				}
+				shared, cerr := id.xPriv.ECDH(ephPub)
+				if cerr != nil {
+					continue
+				}
+				salt := make([]byte, 64)
+				copy(salt[0:32], ephBytes)
+				copy(salt[32:64], id.xPub[:])
+				wrapKey := hkdfSHA256(shared, salt, ageX25519Info, 32)
+				sandbox.ZeroBytes(shared)
+
+				var zeroNonce [12]byte
+				fk, oerr := chacha20Poly1305Open(wrapKey, zeroNonce[:], st.body, nil)
+				sandbox.ZeroBytes(wrapKey)
+				if oerr == nil && len(fk) == 16 {
+					fileKey = fk
+					break
+				}
+				sandbox.ZeroBytes(fk)
+			}
 		}
 		if fileKey != nil {
 			break

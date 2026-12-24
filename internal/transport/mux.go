@@ -25,7 +25,8 @@ const (
 
 	// DefaultHandshakeTimeout bounds incoming mTLS 1.3 handshakes.
 	DefaultHandshakeTimeout = 5 * time.Second
-	// DefaultPreambleTimeout bounds reading or writing the DRAGON/1 preamble line.
+	// DefaultPreambleTimeout bounds the post-handshake Ed25519 exporter proof
+	// exchange and reading or writing the DRAGON/1 preamble line.
 	DefaultPreambleTimeout = 2 * time.Second
 )
 
@@ -85,9 +86,11 @@ type ServerConfig struct {
 	PreambleTimeout  time.Duration
 }
 
-// Server accepts mTLS 1.3 connections and routes them by DRAGON/1 preamble.
+// Server accepts hybrid post-quantum mTLS 1.3 connections, verifies the
+// companion Ed25519 exporter proof, and routes streams by DRAGON/1 preamble.
 type Server struct {
 	tlsCfg           *tls.Config
+	localSigner      *hybridTLSSigner
 	p9Server         *p9.Server
 	svcHandler       SVCHandler
 	handshakeTimeout time.Duration
@@ -98,6 +101,10 @@ type Server struct {
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.TLS == nil {
 		return nil, errors.New("transport: ServerConfig.TLS is required")
+	}
+	localSigner, err := localHybridSigner(cfg.TLS)
+	if err != nil {
+		return nil, err
 	}
 	hsTimeout := cfg.HandshakeTimeout
 	if hsTimeout <= 0 {
@@ -133,6 +140,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	return &Server{
 		tlsCfg:           cfg.TLS,
+		localSigner:      localSigner,
 		p9Server:         cfg.P9,
 		svcHandler:       handler,
 		handshakeTimeout: hsTimeout,
@@ -153,8 +161,9 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	return s.Serve(ctx, ln)
 }
 
-// Serve accepts raw stream connections from ln, upgrades each to mutual TLS 1.3,
-// reads the DRAGON/1 preamble, and dispatches to 9P2000 or SVC.
+// Serve accepts raw stream connections from ln, upgrades each to hybrid mTLS 1.3,
+// verifies the post-handshake Ed25519 session proof, reads the DRAGON/1 preamble,
+// and dispatches to 9P2000 or SVC.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	srvCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -233,14 +242,17 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 
-	if err := tlsConn.SetReadDeadline(time.Now().Add(s.preambleTimeout)); err != nil {
+	if err := tlsConn.SetDeadline(time.Now().Add(s.preambleTimeout)); err != nil {
+		return
+	}
+	if err := performServerHybridAuth(tlsConn, s.localSigner, peer); err != nil {
 		return
 	}
 	line, err := readLineBounded(tlsConn, MaxPreambleBytes)
 	if err != nil {
 		return
 	}
-	if err := tlsConn.SetReadDeadline(time.Time{}); err != nil {
+	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
 		return
 	}
 
@@ -271,7 +283,8 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	}
 }
 
-// Dial9PRaw establishes an mTLS 1.3 connection to addr, sends the DRAGON/1 9P2000
+// Dial9PRaw establishes a hybrid post-quantum mTLS 1.3 connection to addr,
+// completes the Ed25519 session exporter proof, sends the DRAGON/1 9P2000
 // preamble, and returns the raw *tls.Conn ready for 9P2000 wire frames (used by
 // both p9.Client and OS v9fs / 9pfuse mount bridges).
 func Dial9PRaw(ctx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn, PeerInfo, error) {
@@ -295,8 +308,8 @@ func Dial9PRaw(ctx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn,
 	return tlsConn, peer, nil
 }
 
-// Dial9P establishes an mTLS 1.3 connection to addr, sends the DRAGON/1 9P2000
-// preamble, and negotiates a multiplexed p9.Client session.
+// Dial9P establishes a hybrid post-quantum mTLS 1.3 connection to addr, sends
+// the DRAGON/1 9P2000 preamble, and negotiates a multiplexed p9.Client session.
 func Dial9P(ctx context.Context, addr string, tlsCfg *tls.Config, cliCfg p9.ClientConfig) (*p9.Client, PeerInfo, error) {
 	if tlsCfg == nil {
 		return nil, PeerInfo{}, errors.New("transport: nil TLS config")
@@ -318,8 +331,9 @@ func Dial9P(ctx context.Context, addr string, tlsCfg *tls.Config, cliCfg p9.Clie
 	return cli, peer, nil
 }
 
-// DialSVC establishes an mTLS 1.3 connection to addr, negotiates the DRAGON/1 SVC
-// preamble for service, and returns the raw full-duplex *tls.Conn upon `OK`.
+// DialSVC establishes a hybrid post-quantum mTLS 1.3 connection to addr,
+// negotiates the DRAGON/1 SVC preamble for service, and returns the raw
+// full-duplex *tls.Conn upon `OK`.
 func DialSVC(ctx context.Context, addr string, tlsCfg *tls.Config, service string) (*tls.Conn, PeerInfo, error) {
 	if tlsCfg == nil {
 		return nil, PeerInfo{}, errors.New("transport: nil TLS config")
@@ -361,6 +375,10 @@ func DialSVC(ctx context.Context, addr string, tlsCfg *tls.Config, service strin
 }
 
 func dialTLS(ctx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn, PeerInfo, error) {
+	localSigner, err := localHybridSigner(tlsCfg)
+	if err != nil {
+		return nil, PeerInfo{}, err
+	}
 	var d net.Dialer
 	rawConn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -373,6 +391,12 @@ func dialTLS(ctx context.Context, addr string, tlsCfg *tls.Config) (*tls.Conn, P
 	}
 	peer, err := PeerInfoFromTLS(tlsConn)
 	if err != nil {
+		_ = tlsConn.Close()
+		return nil, PeerInfo{}, err
+	}
+	if err := withContextIO(ctx, tlsConn, DefaultPreambleTimeout, func() error {
+		return performClientHybridAuth(tlsConn, localSigner, peer)
+	}); err != nil {
 		_ = tlsConn.Close()
 		return nil, PeerInfo{}, err
 	}

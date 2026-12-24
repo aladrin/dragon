@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -121,13 +120,13 @@ func runFleetTestWorker(args []string) int {
 	}
 }
 
-func buildRuntimeSOPSDoc(t *testing.T, rcpt *ecdh.PublicKey, rcptStr string, kv map[string]string) []byte {
+func buildRuntimeSOPSDoc(t *testing.T, rcpt *secrets.AgeRecipient, rcptStr string, kv map[string]string) []byte {
 	t.Helper()
 	dek := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, dek); err != nil {
 		t.Fatalf("rand dek: %v", err)
 	}
-	armoredDEK, err := secrets.EncryptAge(dek, []*ecdh.PublicKey{rcpt}, true)
+	armoredDEK, err := secrets.EncryptAge(dek, []*secrets.AgeRecipient{rcpt}, true)
 	if err != nil {
 		t.Fatalf("EncryptAge dek: %v", err)
 	}
@@ -222,17 +221,26 @@ func TestEndToEndKeeperFleetCLI(t *testing.T) {
 	}
 	storeRef := strings.TrimSpace(packOut.String())
 
-	// 3. Provision factotum age identity + SOPS v3 AES256_GCM file on keeper ONLY.
-	ageID, err := secrets.GenerateAgeIdentity()
-	if err != nil {
-		t.Fatalf("GenerateAgeIdentity: %v", err)
+	// 3. Provision hybrid post-quantum factotum age identity via `dragon ca age-keygen`
+	//    + SOPS v3 AES256_GCM file on keeper ONLY.
+	ageKeyPath := filepath.Join(t.TempDir(), "keeper-age.txt")
+	var ageOut, ageErr bytes.Buffer
+	if code := run([]string{"ca", "age-keygen", "-out", ageKeyPath}, &ageOut, &ageErr); code != 0 {
+		t.Fatalf("dragon ca age-keygen failed (%d): %s", code, ageErr.String())
 	}
+	if !strings.Contains(ageOut.String(), "kem=mlkem768x25519") {
+		t.Fatalf("expected mlkem768x25519 age-keygen output, got %q", ageOut.String())
+	}
+	if code := run([]string{"ca", "age-keygen", "-out", ageKeyPath}, &ageOut, &ageErr); code == 0 {
+		t.Fatal("expected dragon ca age-keygen without -force to reject existing file")
+	}
+	loadedIDs, err := secrets.LoadAgeIdentitiesFile(ageKeyPath)
+	if err != nil || len(loadedIDs) != 1 || !loadedIDs[0].IsPostQuantum() {
+		t.Fatalf("LoadAgeIdentitiesFile = (%v, %v)", loadedIDs, err)
+	}
+	ageID := loadedIDs[0]
 	defer ageID.Zero()
 
-	ageKeyPath := filepath.Join(t.TempDir(), "keeper-age.txt")
-	if err := os.WriteFile(ageKeyPath, []byte(ageID.EncodeString()+"\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile ageKeyPath: %v", err)
-	}
 	rcpt, err := secrets.ParseAgeRecipient(ageID.Recipient())
 	if err != nil {
 		t.Fatalf("ParseAgeRecipient: %v", err)

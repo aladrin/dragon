@@ -45,7 +45,7 @@ func runKeeper(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	keyFlag := fs.String("key", envOr("DRAGON_KEEPER_KEY", defaultPKIKeeperKey), "Keeper node private key PEM path ($DRAGON_KEEPER_KEY)")
 	jobsDirFlag := fs.String("jobs-dir", envOr("DRAGON_JOBS_DIR", keeper.DefaultJobsDir), "Directory of *.job specifications ($DRAGON_JOBS_DIR)")
 	secretsDirFlag := fs.String("secrets-dir", os.Getenv("DRAGON_SECRETS_DIR"), "Base directory for relative secret paths ($DRAGON_SECRETS_DIR, default -jobs-dir)")
-	ageKeyFlag := fs.String("age-key", envOr("DRAGON_AGE_KEY", os.Getenv("SOPS_AGE_KEY_FILE")), "X25519 age key file for factotum SOPS/age unsealing ($DRAGON_AGE_KEY / $SOPS_AGE_KEY_FILE)")
+	ageKeyFlag := fs.String("age-key", envOr("DRAGON_AGE_KEY", os.Getenv("SOPS_AGE_KEY_FILE")), "Hybrid PQ (ML-KEM-768+X25519) or X25519 age key file for factotum SOPS/age unsealing ($DRAGON_AGE_KEY / $SOPS_AGE_KEY_FILE)")
 	storeDirFlag := fs.String("store-dir", envOr("DRAGON_STORE_DIR", store.DefaultDir), "Authoritative /store directory ($DRAGON_STORE_DIR)")
 	nodesCSVFlag := fs.String("nodes", os.Getenv("DRAGON_NODES"), "Comma-separated <node-id>=<host:port> node targets ($DRAGON_NODES)")
 	intervalFlag := fs.String("reconcile-interval", envOr("DRAGON_RECONCILE_INTERVAL", keeper.DefaultReconcileInterval.String()), "Background drift reconciliation interval ($DRAGON_RECONCILE_INTERVAL)")
