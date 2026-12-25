@@ -381,9 +381,8 @@ The 9-stage suite exercises:
 
 ## Documentation & Manpages
 
-- [`doc/dragon_blueprint.md`](doc/dragon_blueprint.md) — Architecture, wire protocol, security model, and phased design specification.
-- [`doc/unix_philosophy.md`](doc/unix_philosophy.md) — Unix and Plan 9 engineering principles governing Dragon's module boundaries and text streams.
 - [`man/dragon.8`](man/dragon.8), [`man/dragonfs.4`](man/dragonfs.4), [`man/jobfile.5`](man/jobfile.5) — `mdoc(7)` system manual pages installed by `make install`.
+- [Unix Engineering Principles](https://github.com/aladrin/unix-philosophy) — Unix and Plan 9 engineering principles governing Dragon's module boundaries and text streams.
 
 ---
 
